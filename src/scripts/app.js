@@ -31,9 +31,14 @@ function formatStaticEval(line) {
   const f = l?.split(/\s+/);
   return f?.slice(f.indexOf('score') + 1, f.indexOf('nodes'));
 }
+// Linea migliore (pv) dell'ultima riga "info": si legge soltanto, non cambia la ricerca né la valutazione.
+function formatPv(line) {
+  const l = line.split('\n').filter(x => x.startsWith('info') && x.includes(' pv ')).pop();
+  return l ? l.split(' pv ')[1].trim().split(/\s+/).slice(0, 12) : undefined;
+}
 function getBestMove(program, depth, signal) {
   program.postMessage(`go depth ${depth}`);
-  let staticEval;
+  let staticEval, pv;
   return new Promise((resolve, reject) => {
     let dog;
     const arm = () => { clearTimeout(dog); dog = setTimeout(() => { cleanUp(); reject(new Error('timeout')); }, 180000); };
@@ -43,8 +48,9 @@ function getBestMove(program, depth, signal) {
       arm();
       const { movement, none, uci } = formatMove(e.data);
       staticEval = formatStaticEval(e.data) ?? staticEval;
+      pv = formatPv(e.data) ?? pv;
       // Unica aggiunta: con "bestmove (none)" l'originale resterebbe in attesa per sempre.
-      if (movement || none) { cleanUp(); resolve({ staticEval: staticEval ?? [], uci: none ? undefined : uci }); }
+      if (movement || none) { cleanUp(); resolve({ staticEval: staticEval ?? [], uci: none ? undefined : uci, pv }); }
     }
     function abort() { cleanUp(); reject(new Error('canceled')); }
     signal.addEventListener('abort', abort);
@@ -183,6 +189,24 @@ function isSacrifice(move) {
   }
   return false;
 }
+// Stessa logica di isSacrifice, ma restituisce i pezzi sacrificati (serve solo a spiegare la brilliant).
+function sacrificedPieces(move) {
+  const chess = new Chess(move.after), before = new Chess(move.before);
+  const sac = [], out = [];
+  for (const row of chess.board()) for (const sq of row) {
+    if (!sq || sq.type === 'p' || sq.color !== move.color) continue;
+    const { attackers, defenders } = getAttackersDefenders(chess, move.color, sq.square);
+    if (!defenders.length && attackers.length && (!move.captured || move.captured === 'p')) { sac.push(sq); continue; }
+    if ((sq.type === 'n' || sq.type === 'b') && !move.captured && attackers.pieces.findIndex(p => p?.type === 'p') !== -1) { sac.push(sq); continue; }
+    if (sq.type === 'r' && attackers.length && (move.captured !== 'r' && move.captured !== 'q') && !(attackers.length === 1 && (attackers.pieces[0]?.type === 'q' || attackers.pieces[0]?.type === 'r') && defenders.length) && !(defenders.length && (move.captured === 'n' || move.captured === 'b'))) { sac.push(sq); continue; }
+    if (sq.type === 'q' && attackers.length && move.captured !== 'q' && !(attackers.length === 1 && attackers.pieces[0]?.type === 'q' && defenders.length) && !(attackers.length === 1 && attackers.pieces[0]?.type === 'r' && move.captured === 'r' && defenders.length)) { sac.push(sq); continue; }
+  }
+  for (const sq of sac) {
+    const b = before.get(sq.square)?.color === chess.get(sq.square)?.color && before.get(sq.square)?.type === chess.get(sq.square)?.type ? sq.square : move.from;
+    if (couldBeSaved(before, b, invertColor(move.color))) out.push({ type: sq.type, square: sq.square });
+  }
+  return out;
+}
 const isForced = move => new Chess(move.before).moves().length === 1;
 function waitTillReady(engine, signal, ms = 120000) {
   return new Promise((resolve, reject) => {
@@ -261,7 +285,7 @@ async function analyzeSmart(engine, game, H, depth, openings, signal, stats) {
     if (signal.aborted) throw new Error('canceled');
     const fen = j === -1 ? H[0].before : H[j].after;
     if (new Chess(fen).isCheckmate()) E.set(j, { e: ['mate'] });
-    else { const r = await analyzeFen(engine, fen, depth, signal); E.set(j, { e: r.staticEval, u: r.uci }); }
+    else { const r = await analyzeFen(engine, fen, depth, signal); E.set(j, { e: r.staticEval, u: r.uci, p: r.pv }); }
   }
   stats.pos += need.length; stats.skipped += H.length + 1 - need.length;
   const found = [];
@@ -846,7 +870,7 @@ async function openReview(url, ply) {
   const c = new Chess(); c.loadPgn(item.g.pgn.replace(/^%.*/gm, ''));
   const H = c.history({ verbose: true }), hd = c.header();
   rv?.ctrl.abort();
-  rv = { H, item, ply, flip: item.g.color === 'b', moves: [], e0: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
+  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
   $('rvT').textContent = `${rv.white} – ${rv.black} · ${new Date(item.g.ts).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
   $('rv').showModal(); drawReview();
   const rec = await cacheGet(item.k);
@@ -912,7 +936,7 @@ async function openReview(url, ply) {
         for (const p of chunk) {
           if (signal.aborted) throw new Error('canceled');
           const r = await analyzeFen(w, p === 0 ? H[0].before : H[p - 1].after, f.depth, signal);
-          E[p] = { e: r.staticEval, u: r.uci };
+          E[p] = { e: r.staticEval, u: r.uci, p: r.pv };
           done++; rate(); show();
         }
       }));
@@ -920,12 +944,100 @@ async function openReview(url, ply) {
       if (bad) { failed = bad.reason?.message !== 'canceled'; throw bad.reason; }
     }
     rate();
-    if (rec && me.moves.length === L) await cachePut({ ...rec, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves } });
+    if (rec && me.moves.length === L) { const cur = await cacheGet(item.k) || rec; await cachePut({ ...cur, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves } }); }
     if (rv === me) { $('rvProg').textContent = `Analisi completata e salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); }
   } catch (err) {
     if (rv === me && !signal.aborted) $('rvProg').textContent = 'Analisi interrotta: ' + (err.message === 'engine' ? 'il motore non si è caricato.' : err.message);
   } finally {
     if (failed) ws.forEach(w => w.terminate()); else giveEngines(f.engKey, ws);
+  }
+}
+/* ---------- Spiegazione di una brilliant ----------
+   Le cifre vengono dalle stesse valutazioni e dalle stesse soglie che hanno deciso la brilliant (regole di Brilliant Chess).
+   Il motore serve solo per la linea migliore e per mostrare cosa succede se l'avversario accetta il sacrificio. */
+const PIECE = { p: 'il pedone', n: 'il cavallo', b: "l'alfiere", r: 'la torre', q: 'la donna', k: 'il re' };
+const PVAL = { p: 1, n: 3, b: 3, r: 5, q: 9, k: 100 };
+const fmtNum = x => (Math.round(x * 10) / 10).toLocaleString('it-IT', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+const moveNum = (i, H) => { const n = Math.ceil((i + 1) / 2); return H[i].color === 'w' ? `${n}.` : `${n}…`; };
+// sequenza di mosse UCI in notazione italiana numerata a partire da una posizione
+function lineSan(fen, ucis, max = 8) {
+  if (!ucis?.length) return '';
+  const c = new Chess(fen), parts = [];
+  let n = Number(fen.split(' ')[5]) || 1, side = fen.split(' ')[1];
+  for (const u of ucis.slice(0, max)) {
+    let mv; try { mv = c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); } catch { break; }
+    parts.push(side === 'w' ? `${n}. ${mv.san}` : parts.length ? mv.san : `${n}… ${mv.san}`);
+    if (side === 'b') n++;
+    side = side === 'w' ? 'b' : 'w';
+  }
+  return parts.join(' ');
+}
+function explainBrilliant(i) {
+  const { H, moves } = rv, m = H[i], col = m.color === 'w' ? 'Bianco' : 'Nero';
+  const evAt = k => k === 0 ? rv.e0 : moves[k - 1]?.e;
+  const stmAt = k => k === 0 ? H[0].color : invertColor(H[k - 1].color);
+  const pawns = k => { const e = evAt(k); if (!e || e[0] === 'mate' || e[1] === undefined) return null; return Number(e[1]) / 100 * (stmAt(k) === 'w' ? 1 : -1); };
+  // pedoni persi dalla mossa j per chi l'ha giocata (come evaluationDiff / prevDiff di Brilliant Chess)
+  const loss = j => { if (j < 0) return null; const a = pawns(j), b = pawns(j + 1); if (a === null || b === null) return null; return H[j].color === 'w' ? a - b : b - a; };
+  const bad = d => d !== null && d >= 0.8;
+  const out = [];
+  const pcs = sacrificedPieces(m);
+  if (pcs.length) out.push(`<p><b>Il sacrificio.</b> Con ${esc(moveNum(i, H))} ${esc(m.san)} il ${col} lascia ${pcs.map(p => `${PIECE[p.type]} in ${p.square}`).join(' e ')} alla mercé dell'avversario: ${pcs.length > 1 ? 'possono' : 'può'} essere ${pcs.length > 1 ? 'catturati' : 'catturat' + (['r', 'q'].includes(pcs[0].type) ? 'a' : 'o')} senza un compenso immediato, anche se ${pcs.length > 1 ? 'si potevano' : 'si poteva'} salvare.</p>`);
+  const after = evAt(i + 1);
+  if (after?.[0] === 'mate' && after[1] !== undefined) {
+    out.push(`<p><b>Perché è brilliant.</b> Il sacrificio porta a uno scacco matto forzato in ${Math.abs(Number(after[1]))} ${Math.abs(Number(after[1])) === 1 ? 'mossa' : 'mosse'}: per Brilliant Chess un sacrificio che avvia (o prosegue) un matto forzato è brilliant.</p>`);
+  } else {
+    const my = loss(i), o1 = loss(i - 1), me2 = loss(i - 2), o3 = loss(i - 3);
+    const opp = bad(o1) ? { j: i - 1, d: o1 } : (!bad(me2) && bad(o3)) ? { j: i - 3, d: o3 } : null;
+    const keep = my === null ? '' : my <= 0.05 ? 'non perde nulla rispetto alla posizione precedente' : `perde solo ${fmtNum(my)} ${my === 1 ? 'pedone' : 'pedoni'} di valutazione`;
+    out.push(`<p><b>Perché è brilliant.</b> È un sacrificio e allo stesso tempo una delle mosse migliori: ${keep} (la soglia di Brilliant Chess è 0,4).` +
+      (opp ? ` Inoltre sfrutta un errore dell'avversario: con ${esc(moveNum(opp.j, H))} ${esc(H[opp.j].san)} il ${opp.j % 2 ? 'Nero' : 'Bianco'} aveva perso ${fmtNum(opp.d)} pedoni di valutazione.` : '') + '</p>');
+  }
+  const it = s => s.replace('.', ',');
+  const tb = it(whiteEval(evAt(i), stmAt(i)).t), ta = it(whiteEval(after, stmAt(i + 1)).t);
+  out.push(`<p><b>Valutazione.</b> Prima della mossa ${esc(tb)}, dopo ${esc(ta)} <span class="hint">(+ = vantaggio del Bianco, − = del Nero)</span>.</p>`);
+  const w = rv.why[i];
+  if (!w) out.push('<p class="hint">Calcolo la linea migliore e cosa succede se il sacrificio viene accettato…</p>');
+  else if (w.err) out.push(`<p class="hint">${esc(w.err)}</p>`);
+  else {
+    if (w.pv?.length) out.push(`<p><b>La linea di Stockfish dopo la mossa.</b> ${esc(lineSan(m.after, w.pv))}</p>`);
+    if (w.acc) out.push(`<p><b>Se l'avversario accetta il sacrificio</b> con ${esc(lineSan(m.after, [w.acc.u]))}: ${w.acc.p?.length ? `${esc(lineSan(w.acc.fen, w.acc.p))}, e la` : 'la'} valutazione è ${esc(it(whiteEval(w.acc.e, m.color).t))}.</p>`);
+  }
+  return out.join('');
+}
+// parte del motore: linea migliore dopo la brilliant e risposta alla cattura del pezzo sacrificato
+async function loadWhy(i) {
+  const me = rv; if (!me || me.why[i] !== undefined) return;
+  me.why[i] = null;
+  const { H, f } = me, m = H[i], key = `${f.engKey}|${f.depth}|${i}`;
+  let w = null;
+  try {
+    const rec = await cacheGet(me.item.k);
+    if (rec?.why?.[key]) { me.why[i] = rec.why[key]; if (rv === me) drawReview(); return; }
+    const files = await loadEngineParts(f.eng);
+    [w] = await takeEngines(f, files, 1);
+    const sig = me.ctrl.signal;
+    w.postMessage('stop'); w.postMessage('ucinewgame'); await waitTillReady(w, sig);
+    const res = {};
+    if (!new Chess(m.after).isGameOver()) res.pv = (await analyzeFen(w, m.after, f.depth, sig)).pv;
+    // la cattura più naturale del pezzo sacrificato: quella col pezzo che vale meno
+    const pcs = sacrificedPieces(m), pos = new Chess(m.after);
+    const caps = pos.moves({ verbose: true }).filter(x => pcs.some(p => p.square === x.to)).sort((a, b) => PVAL[a.piece] - PVAL[b.piece]);
+    if (caps.length) {
+      const cap = caps[0], fen = cap.after, u = cap.from + cap.to + (cap.promotion || '');
+      const c2 = new Chess(fen);
+      if (c2.isCheckmate()) res.acc = { u, fen, e: ['mate'], p: [] };
+      else { const r = await analyzeFen(w, fen, f.depth, sig); res.acc = { u, fen, e: r.staticEval, p: r.pv }; }
+    }
+    me.why[i] = res;
+    // si rilegge il record appena prima di scrivere: intanto l'analisi partita potrebbe aver salvato la sua parte
+    const cur = await cacheGet(me.item.k);
+    if (cur) await cachePut({ ...cur, why: { ...(cur.why || {}), [key]: res } });
+  } catch (err) {
+    me.why[i] = err.message === 'canceled' ? undefined : { err: 'Linea del motore non disponibile: ' + (err.message === 'engine' ? 'il motore non si è caricato.' : err.message) };
+  } finally {
+    if (w) giveEngines(f.engKey, [w]);
+    if (rv === me) drawReview();
   }
 }
 function drawReview() {
@@ -940,6 +1052,13 @@ function drawReview() {
     const ev = a ? whiteEval(a.e, m.color === 'w' ? 'b' : 'w') : null;
     $('rvNow').innerHTML = `<b>${esc(num)} ${esc(m.san)}</b> ${a ? `<span class="rb" style="background:${RT[a.r][2]}">${RT[a.r][1]}</span>${RT[a.r][0]} · valutazione ${esc(ev.t)}${a.b && a.b !== m.san && !['best', 'book', 'forced', 'brilliant'].includes(a.r) ? ` · la migliore era <b>${esc(a.b)}</b>` : ''}` : '· in analisi…'}`;
   }
+  // spiegazione quando si è su una brilliant
+  const why = $('rvWhy');
+  if (a?.r === 'brilliant') {
+    why.hidden = false;
+    why.innerHTML = `<h3><span class="rb" style="background:${RT.brilliant[2]}">!!</span>Perché ${esc(m.san)} è brilliant</h3>` + explainBrilliant(ply - 1);
+    if (rv.why[ply - 1] === undefined && moves.length === H.length) loadWhy(ply - 1);
+  } else { why.hidden = true; why.innerHTML = ''; }
   // grafico della valutazione
   const pts = [whiteEval(rv.e0, 'w').v, ...moves.map((x, i) => whiteEval(x.e, H[i].color === 'w' ? 'b' : 'w').v)];
   const N = Math.max(1, H.length), X = i => (i / N * 100).toFixed(2), Y = v => (20 - v * 1.9).toFixed(2);
