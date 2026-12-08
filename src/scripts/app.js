@@ -9,6 +9,7 @@ const ENGINES = {
 };
 const OPENINGS = BC + 'openings/openings.json';
 const HASH_MB = 1024;
+const ENGINE_CACHE = 'motori-stockfish-v1';
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const MONTHS = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
@@ -51,9 +52,12 @@ function getBestMove(program, depth, signal) {
     arm();
   });
 }
+let posDone = 0; // posizioni analizzate in tutto: serve a misurare la velocità reale del dispositivo
 async function analyzeFen(program, fen, depth, signal) {
   program.postMessage(`position fen ${fen}`);
-  return getBestMove(program, depth, signal);
+  const r = await getBestMove(program, depth, signal);
+  posDone++;
+  return r;
 }
 
 /* Solo i rami che portano a "book", "brilliant" o altro: le regole delle brilliant sono copiate riga per riga. */
@@ -204,26 +208,27 @@ async function analyzeGame(engine, game, depth, openings, signal, smart, stats) 
   engine.postMessage('stop'); engine.postMessage('ucinewgame');
   await waitTillReady(engine, signal);
   let prevEvals = [], prevSac = false;
-  const found = [];
+  const found = [], ev = [];
   for (let i = 0; i < history.length; i++) {
     if (signal.aborted) throw new Error('canceled');
     const move = history[i];
-    if (i === 0) { const r = await analyzeFen(engine, move.before, depth, signal); prevEvals = [r.staticEval]; prevSac = false; }
+    if (i === 0) { const r = await analyzeFen(engine, move.before, depth, signal); prevEvals = [r.staticEval]; prevSac = false; ev.push({ e: r.staticEval, u: r.uci }); }
     chess.load(move.after);
-    let sacrifice, staticEval, forced;
+    let sacrifice, staticEval, forced, uci;
     if (chess.isCheckmate()) { sacrifice = false; staticEval = ['mate']; forced = false; }
     else {
       sacrifice = move.promotion ? false : isSacrifice(move);
-      ({ staticEval } = await analyzeFen(engine, move.after, depth, signal));
+      ({ staticEval, uci } = await analyzeFen(engine, move.after, depth, signal));
       forced = isForced(move);
     }
+    ev.push({ e: staticEval, u: uci });
     const rating = forced ? 'forced' : getMoveRating(staticEval, prevEvals, move.after, move.color, sacrifice, prevSac, openings);
     if (rating === 'brilliant' && move.color === game.color)
       found.push({ ply: i + 1, san: move.san, from: move.from, to: move.to, fen: move.after });
     prevEvals = [staticEval, ...prevEvals];
     prevSac = sacrifice;
   }
-  return found;
+  return { found, ev };
 }
 
 /* Analisi rapida, verdetto identico all'analisi completa.
@@ -246,7 +251,7 @@ async function analyzeSmart(engine, game, H, depth, openings, signal, stats) {
     if (m.color !== game.color || openings[m.after] || isForced(m)) continue;
     if (sacOf(i)) cands.push(i);
   }
-  if (!cands.length) { stats.skipped += H.length + 1; stats.gamesSkipped++; return []; }
+  if (!cands.length) { stats.skipped += H.length + 1; stats.gamesSkipped++; return { found: [], ev: [] }; }
   const last = cands[cands.length - 1];
   const need = []; for (let j = -1; j <= last; j++) need.push(j);
   engine.postMessage('stop'); engine.postMessage('ucinewgame');
@@ -255,18 +260,20 @@ async function analyzeSmart(engine, game, H, depth, openings, signal, stats) {
   for (const j of need) {
     if (signal.aborted) throw new Error('canceled');
     const fen = j === -1 ? H[0].before : H[j].after;
-    E.set(j, new Chess(fen).isCheckmate() ? ['mate'] : (await analyzeFen(engine, fen, depth, signal)).staticEval);
+    if (new Chess(fen).isCheckmate()) E.set(j, { e: ['mate'] });
+    else { const r = await analyzeFen(engine, fen, depth, signal); E.set(j, { e: r.staticEval, u: r.uci }); }
   }
   stats.pos += need.length; stats.skipped += H.length + 1 - need.length;
   const found = [];
   for (const i of cands) {
     const prev = [];
-    for (let k = 0; k < 4; k++) if (i - 1 - k >= -1) prev[k] = E.get(i - 1 - k);
+    for (let k = 0; k < 4; k++) if (i - 1 - k >= -1) prev[k] = E.get(i - 1 - k).e;
     const m = H[i];
-    if (getMoveRating(E.get(i), prev, m.after, m.color, true, sacOf(i - 1), openings) === 'brilliant')
+    if (getMoveRating(E.get(i).e, prev, m.after, m.color, true, sacOf(i - 1), openings) === 'brilliant')
       found.push({ ply: i + 1, san: m.san, from: m.from, to: m.to, fen: m.after });
   }
-  return found;
+  // Le valutazioni (posizione iniziale compresa) servono all'analisi partita: sono le stesse che darebbe l'analisi completa.
+  return { found, ev: need.map(j => E.get(j)) };
 }
 
 /* ---------- Motore: Stockfish 17 caricato dal sito di Brilliant Chess ---------- */
@@ -277,13 +284,19 @@ async function loadEngineParts(eng) {
   if (engineFiles[eng.wasm]) return engineFiles[eng.wasm];
   const urls = eng.parts ? [...Array(eng.parts).keys()].map(i => eng.wasm.replace(/\.wasm$/, `-part-${i}.wasm`)) : [eng.wasm];
   let got = 0;
-  const show = () => { msg(`Scarico ${eng.name}: ${(got / 1048576).toFixed(0)} / ${(eng.size / 1048576).toFixed(0)} MB (solo la prima volta, poi resta in cache)`); $('pbar').style.width = Math.min(100, got / eng.size * 100).toFixed(1) + '%'; };
+  const show = () => { msg(`Scarico ${eng.name}: ${(got / 1048576).toFixed(0)} / ${(eng.size / 1048576).toFixed(0)} MB (solo la prima volta, poi resta salvato nel browser)`); $('pbar').style.width = Math.min(100, got / eng.size * 100).toFixed(1) + '%'; };
+  // La cache HTTP del browser spesso non tiene file da 100 MB: il motore va in Cache Storage, così si scarica una volta sola.
+  let cache = null;
+  try { cache = await caches.open(ENGINE_CACHE); } catch {}
   const blobs = await Promise.all(urls.map(async url => {
+    try { const hit = await cache?.match(url); if (hit) { const b = await hit.blob(); if (b.size) return [url, b]; } } catch {}
     const r = await fetch(url);
     if (!r.ok) throw new Error('engine');
     const rd = r.body.getReader(), chunks = [];
     for (;;) { const { done, value } = await rd.read(); if (done) break; chunks.push(value); got += value.length; show(); }
-    return [url, new Blob(chunks, { type: 'application/wasm' })];
+    const b = new Blob(chunks, { type: 'application/wasm' });
+    try { await cache?.put(url, new Response(b, { headers: { 'Content-Type': 'application/wasm' } })); } catch {}
+    return [url, b];
   }));
   return engineFiles[eng.wasm] = Object.fromEntries(blobs);
 }
@@ -310,6 +323,54 @@ async function createEngine(eng, parts) {
   w.postMessage(`setoption name Hash value ${hash}`);
   await waitTillReady(w, null, 30000);
   return w;
+}
+/* Motori già avviati restano pronti per qualche minuto: la ricerca e l'analisi partita non ripagano ogni volta
+   i secondi di avvio. Ogni uso ricomincia con stop + ucinewgame + isready, quindi un motore riusato dà gli stessi
+   risultati di uno nuovo (impostazioni identiche, tabella hash svuotata). */
+const enginePool = {};
+let poolTimer = 0;
+/* Capacità del dispositivo: quanti motori far lavorare insieme.
+   Ogni motore usa un thread del processore e circa 1,25 GB di memoria (1 GB di tabella hash, come Brilliant Chess,
+   più rete neurale e codice). Si lascia un thread libero per la pagina e si usa al massimo il 70% della memoria. */
+const isMobile = /Android|iPhone|iPad|iPod|Mobi/i.test(navigator.userAgent) || (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
+const deviceThreads = navigator.hardwareConcurrency || 2;
+const deviceRamGB = navigator.deviceMemory || (isMobile ? 4 : 8); // Safari e Firefox non la dicono: stima prudente
+// Nessun tetto fisso: si usano tutti i thread meno uno. Chrome dichiara al massimo 8 GB anche su PC con molta più
+// memoria, quindi la memoria limita solo quando il browser dice chiaramente che è poca (meno di 8 GB).
+const memEngines = deviceRamGB >= 8 && !isMobile ? Infinity : Math.max(1, Math.floor(deviceRamGB * 0.7 / 1.25));
+const autoEngines = Math.max(1, Math.min(deviceThreads - 1, memEngines));
+/* Modalità automatica: il sito misura quanti motori rendono davvero su questo dispositivo e se lo ricorda.
+   { good: motori che hanno dato il miglior risultato, ceiling: oltre non conviene (o la pagina si è chiusa), trying: prova in corso } */
+const TUNE_KEY = 'bfMotori';
+function loadTune() {
+  try {
+    const t = JSON.parse(localStorage.getItem(TUNE_KEY) || 'null');
+    if (!t || t.threads !== deviceThreads) return null;
+    // una prova lasciata a metà vuol dire che la pagina si è chiusa (memoria finita): non si supera più il valore buono
+    if (t.trying) { const fixed = { good: t.good, ceiling: t.good, crashTs: Date.now() }; saveTune(fixed); return fixed; }
+    // il limite dovuto a una chiusura vale un giorno: magari quella volta c'erano altri programmi aperti
+    if (t.ceiling && (!t.crashTs || Date.now() - t.crashTs > 864e5)) { delete t.ceiling; delete t.crashTs; }
+    return t;
+  } catch { return null; }
+}
+function saveTune(t) { try { localStorage.setItem(TUNE_KEY, JSON.stringify({ ...t, threads: deviceThreads })); } catch {} }
+// Si riparte sempre da pochi motori (al massimo 4) e si risale misurando: se ora ci sono altri programmi aperti
+// che occupano processore o memoria, la velocità smette di crescere prima e il sito si ferma prima.
+const tunedEngines = () => Math.min(loadTune()?.good || 4, 4, Math.max(1, deviceThreads - 1));
+async function takeEngines(f, parts, n) {
+  for (const k in enginePool) if (k !== f.engKey) { enginePool[k].forEach(w => w.terminate()); delete enginePool[k]; }
+  const got = (enginePool[f.engKey] ||= []).splice(0, n);
+  // quelli avanzati occuperebbero memoria per niente
+  enginePool[f.engKey].splice(0).forEach(w => w.terminate());
+  const more = await Promise.allSettled([...Array(Math.max(0, n - got.length))].map(() => createEngine(f.eng, parts)));
+  for (const m of more) if (m.status === 'fulfilled') got.push(m.value);
+  if (!got.length) throw new Error('engine');
+  return got;
+}
+function giveEngines(engKey, ws) {
+  (enginePool[engKey] ||= []).push(...ws.filter(Boolean));
+  clearTimeout(poolTimer);
+  poolTimer = setTimeout(() => { for (const k in enginePool) { enginePool[k].forEach(w => w.terminate()); delete enginePool[k]; } }, 180000);
 }
 
 /* ---------- Archivio locale (IndexedDB) ---------- */
@@ -505,9 +566,9 @@ async function start(e) {
     const [parts, openings] = await Promise.all([loadEngineParts(f.eng), fetch(OPENINGS).then(r => r.json())]);
     if (ctrl.signal.aborted) throw new Error('canceled');
     msg(`Avvio di ${f.eng.name}…`);
-    run.engines.push(await createEngine(f.eng, parts));
-    const more = await Promise.allSettled([...Array(par - 1)].map(() => createEngine(f.eng, parts)));
-    for (const m of more) if (m.status === 'fulfilled') run.engines.push(m.value);
+    const auto = par === 0;
+    run.engines.push(...await takeEngines(f, parts, auto ? tunedEngines() : par));
+    run.retire = new Set();
     if (ctrl.signal.aborted) throw new Error('canceled');
     msg(`Analisi in corso con ${run.engines.length} ${run.engines.length > 1 ? 'motori' : 'motore'}. Puoi lasciare la pagina aperta in un'altra scheda.`);
 
@@ -541,13 +602,17 @@ async function start(e) {
 
     const loop = async idx => {
       for (;;) {
+        if (run.retire.has(idx)) { run.engines[idx]?.terminate(); run.engines[idx] = null; return; } // motore in più che non rendeva
         const g = await next();
         if (!g || ctrl.signal.aborted) return;
         run.active++; updateStats();
         try {
-          const br = await analyzeGame(run.engines[idx], g, depth, openings, ctrl.signal, smart, stats);
+          const { found: br, ev } = await analyzeGame(run.engines[idx], g, depth, openings, ctrl.signal, smart, stats);
           const meta = { url: g.url, ts: g.ts, color: g.color, me: g.me, tc: g.tcName, opp: g.opp, oppR: g.oppR, myR: g.myR, res: g.res, pgn: br.length ? g.pgn : undefined };
-          if (!await cachePut({ key: prefix + g.id, id: g.id, g: meta, br }) && !run.warned) { run.warned = true; msg('Attenzione: il browser non permette di salvare l\'archivio (navigazione in incognito?). I risultati si perderanno chiudendo la pagina.', true); }
+          // Per le partite con brilliant si tengono anche le valutazioni: l'analisi partita le riusa e parte già da lì.
+          const rec = { key: prefix + g.id, id: g.id, g: meta, br };
+          if (br.length && ev.length) rec.ev = { eng: f.engKey, depth, list: ev };
+          if (!await cachePut(rec) && !run.warned) { run.warned = true; msg('Attenzione: il browser non permette di salvare l\'archivio (navigazione in incognito?). I risultati si perderanno chiudendo la pagina.', true); }
           if (smart && stats.pos + stats.skipped && !$('msg').classList.contains('err')) msg(`Analisi rapida con ${run.engines.length} ${run.engines.length > 1 ? 'motori' : 'motore'}: ${stats.gamesSkipped} partite senza alcun tuo sacrificio saltate, ${stats.skipped} posizioni su ${stats.pos + stats.skipped} non necessarie (${Math.round(stats.skipped / (stats.pos + stats.skipped) * 100)}%). Ogni partita è salvata appena finita.`);
           seen.set(g.id, true);
           shown.games.push(meta);
@@ -558,13 +623,45 @@ async function start(e) {
           if (ctrl.signal.aborted) return;
           if (err.message === 'timeout') {
             try { run.engines[idx].terminate(); } catch {}
+            run.engines[idx] = null; // un motore chiuso non deve tornare tra quelli riutilizzabili
             try { run.engines[idx] = await createEngine(f.eng, parts); } catch { return; }
           }
           run.done++; // partita non leggibile o motore bloccato: saltata
         } finally { run.active--; updateStats(); }
       }
     };
-    await Promise.all(run.engines.map((_, i) => loop(i)));
+    run.loops = run.engines.map((_, i) => loop(i));
+    /* Taratura automatica: si aggiungono motori a gradini e si misurano le posizioni analizzate al secondo.
+       Ci si ferma quando un gradino non porta almeno l'8% in più, se un motore non parte o se finiscono i thread.
+       Il numero di motori non cambia le valutazioni (ogni partita ha il suo motore), quindi i risultati restano identici. */
+    const tuner = auto ? (async () => {
+      const wait = async ms => { const end = performance.now() + ms; while (performance.now() < end && !run.tuneStop && !ctrl.signal.aborted) await new Promise(r => setTimeout(r, 500)); };
+      const measure = async () => { await wait(10000); const p0 = posDone, t0 = performance.now(); await wait(30000); return run.tuneStop || ctrl.signal.aborted ? 0 : (posDone - p0) / ((performance.now() - t0) / 1000); };
+      const t = loadTune() || {};
+      const ceiling = Math.min(t.ceiling ?? Infinity, deviceThreads - 1);
+      const alive = () => run.engines.filter(Boolean).length - run.retire.size;
+      let rate = await measure();
+      while (rate && !ctrl.signal.aborted && !run.tuneStop) {
+        const n = alive();
+        if (n >= ceiling || (run.listed && run.queue.length < n)) break;
+        const add = Math.min(ceiling - n, Math.max(1, Math.round(n / 2)));
+        saveTune({ good: n, trying: n + add, ceiling: t.ceiling });
+        msg(`Misuro le prestazioni di questo dispositivo: ${n} motori → ${(rate * 60).toFixed(0)} posizioni al minuto, provo con ${n + add}…`);
+        const fresh = (await Promise.allSettled([...Array(add)].map(() => createEngine(f.eng, parts)))).filter(x => x.status === 'fulfilled').map(x => x.value);
+        if (!fresh.length || ctrl.signal.aborted || run.tuneStop) { fresh.forEach(w => w.terminate()); saveTune(fresh.length ? { good: n } : { good: n, ceiling: n, crashTs: Date.now() }); break; }
+        const ids = fresh.map(w => run.engines.push(w) - 1);
+        ids.forEach(i => run.loops.push(loop(i)));
+        const r2 = await measure();
+        if (!r2) { saveTune({ good: n, ceiling: t.ceiling }); break; }
+        if (r2 < rate * 1.08) { ids.forEach(i => run.retire.add(i)); saveTune({ good: n }); msg(`Prestazioni misurate: oltre ${n} motori questo dispositivo non va più veloce. Uso ${n} motori.`); break; }
+        rate = r2; saveTune({ good: alive(), ceiling: t.ceiling });
+        msg(`Prestazioni misurate: con ${alive()} motori ${(rate * 60).toFixed(0)} posizioni al minuto.`);
+      }
+    })() : null;
+    while (run.loops.length) await Promise.all(run.loops.splice(0));
+    run.tuneStop = true;
+    await tuner;
+    while (run.loops.length) await Promise.all(run.loops.splice(0));
     await producer;
     if (!ctrl.signal.aborted && !$('msg').classList.contains('err')) msg(`Finito: ${run.found} partite controllate, ${shown.list.length} brilliant trovate.` +
       (run.unknown ? ` ${run.unknown} partite saltate perché non risulta con certezza con quale colore giocavi.` : ''));
@@ -572,7 +669,7 @@ async function start(e) {
     if (err.message === 'engine' || err.message === 'timeout') msg('Il motore non si è avviato. Ricarica la pagina e riprova (serve una connessione a internet).', true);
     else if (err.message !== 'canceled') msg('Errore: ' + err.message, true);
   } finally {
-    run.engines.forEach(w => w.terminate());
+    giveEngines(f.engKey, run.engines);
     try { wake?.release(); } catch {}
     run = null; $('go').disabled = false; $('stop').disabled = true;
     await loadView(f);
@@ -757,33 +854,79 @@ async function openReview(url, ply) {
     rv.moves = rec.rev.moves; rv.e0 = rec.rev.e0; $('rvProg').textContent = `Analisi salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); return;
   }
   const me = rv, signal = me.ctrl.signal;
-  let w;
+  /* Analisi in parallelo. Le posizioni sono 0..L (0 = iniziale, p = dopo la mossa p).
+     - Se la ricerca delle brilliant ha salvato le valutazioni, la prima parte è già pronta ed è identica.
+     - Altrimenti il primo motore analizza in ordine dalla posizione iniziale fino alla brilliant compresa,
+       esattamente come l'analisi completa: la brilliant della scheda resta la stessa.
+     - Il resto della partita è diviso fra gli altri motori, a blocchi di posizioni consecutive. */
+  const L = H.length, E = new Array(L + 1);
+  const st = rec?.ev;
+  if (st && st.eng === f.engKey && st.depth === f.depth) st.list.forEach((x, p) => { if (p <= L && x) E[p] = x; });
+  let known = 0; while (known <= L && E[known]) known++;
+  const bmax = Math.max(0, ...shown.list.filter(x => x.k === item.k).map(x => x.ply));
+  if (known <= bmax) { E.fill(undefined); known = 0; }
+  const info = H.map(m => {
+    const c = new Chess(m.after), mate = c.isCheckmate();
+    return { mate, over: c.isGameOver(), sac: mate || m.promotion ? false : isSacrifice(m), forced: mate ? false : isForced(m) };
+  });
+  info.forEach((x, i) => { if (x.mate) E[i + 1] = { e: ['mate'] }; });
+  const todo = [];
+  for (let p = known; p <= L; p++) if (!E[p]) todo.push(p);
+  let ws = [], failed = false, openings, done = 0;
+  const rate = () => {
+    while (me.moves.length < L) {
+      const i = me.moves.length;
+      if (!E[0] || !E[i + 1]) break;
+      const m = H[i], x = info[i];
+      const prev = []; for (let k = 0; k < 4 && i - k >= 0; k++) prev.push(E[i - k].e);
+      const prevBest = i === 0 ? uciToSan(E[0].u, H[0].before) : info[i - 1].over ? '' : uciToSan(E[i].u, H[i - 1].after);
+      const prevSac = i === 0 ? false : info[i - 1].sac;
+      const r = x.forced ? 'forced' : rateFull(E[i + 1].e, prev, prevBest, m.san, m.after, m.color, x.sac, prevSac, openings);
+      me.moves.push({ r, e: E[i + 1].e, b: prevBest });
+    }
+    me.e0 = E[0]?.e ?? null;
+  };
   try {
     $('rvProg').textContent = `Preparo ${f.eng.name}…`;
-    const [files, openings] = await Promise.all([loadEngineParts(f.eng), getOpenings()]);
-    w = await createEngine(f.eng, files);
-    if (signal.aborted) return;
-    w.postMessage('stop'); w.postMessage('ucinewgame'); await waitTillReady(w, signal);
-    const ch = new Chess();
-    const r0 = await analyzeFen(w, H[0].before, f.depth, signal);
-    let prev = [r0.staticEval], prevSac = false, prevBest = uciToSan(r0.uci, H[0].before);
-    me.e0 = r0.staticEval;
-    for (const m of H) {
-      ch.load(m.after);
-      let sac, se, forced, uci;
-      if (ch.isCheckmate()) { sac = false; se = ['mate']; forced = false; }
-      else { sac = m.promotion ? false : isSacrifice(m); const r = await analyzeFen(w, m.after, f.depth, signal); se = r.staticEval; uci = r.uci; forced = isForced(m); }
-      const r = forced ? 'forced' : rateFull(se, prev, prevBest, m.san, m.after, m.color, sac, prevSac, openings);
-      me.moves.push({ r, e: se, b: prevBest });
-      prevBest = ch.isGameOver() ? '' : uciToSan(uci, m.after);
-      prev = [se, ...prev]; prevSac = sac;
-      if (rv === me) { $('rvProg').textContent = `Analisi con ${f.eng.name}, profondità ${f.depth}: mossa ${me.moves.length} di ${H.length}…`; drawReview(); }
+    let files;
+    [files, openings] = await Promise.all([loadEngineParts(f.eng), getOpenings()]);
+    rate();
+    if (todo.length) {
+      const par = f.par || loadTune()?.good || tunedEngines();
+      const want = Math.max(1, Math.min(run ? Math.ceil(par / 2) : par, todo.length));
+      ws = await takeEngines(f, files, want);
+      if (signal.aborted) return;
+      // blocchi di posizioni consecutive (la tabella hash di un motore aiuta la posizione successiva)
+      const split = (list, k) => [...Array(k).keys()].map(i => list.slice(Math.floor(list.length * i / k), Math.floor(list.length * (i + 1) / k))).filter(c => c.length);
+      let chunks;
+      if (known === 0 && ws.length > 1) {
+        const after = todo.findIndex(p => p > bmax);
+        const first = after < 0 ? todo : todo.slice(0, Math.max(after, Math.ceil(todo.length / ws.length)));
+        chunks = [first, ...split(todo.slice(first.length), ws.length - 1)];
+      } else chunks = split(todo, ws.length);
+      const show = () => { if (rv === me) { $('rvProg').textContent = `Analisi con ${f.eng.name}, profondità ${f.depth}, ${chunks.length} ${chunks.length > 1 ? 'motori in parallelo' : 'motore'}: posizione ${done} di ${todo.length}…`; drawReview(); } };
+      show();
+      const results = await Promise.allSettled(chunks.map(async (chunk, i) => {
+        const w = ws[i];
+        w.postMessage('stop'); w.postMessage('ucinewgame'); await waitTillReady(w, signal);
+        for (const p of chunk) {
+          if (signal.aborted) throw new Error('canceled');
+          const r = await analyzeFen(w, p === 0 ? H[0].before : H[p - 1].after, f.depth, signal);
+          E[p] = { e: r.staticEval, u: r.uci };
+          done++; rate(); show();
+        }
+      }));
+      const bad = results.find(x => x.status === 'rejected');
+      if (bad) { failed = bad.reason?.message !== 'canceled'; throw bad.reason; }
     }
-    if (rec) await cachePut({ ...rec, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves } });
-    if (rv === me) $('rvProg').textContent = `Analisi completata e salvata (${f.eng.name}, profondità ${f.depth}).`;
+    rate();
+    if (rec && me.moves.length === L) await cachePut({ ...rec, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves } });
+    if (rv === me) { $('rvProg').textContent = `Analisi completata e salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); }
   } catch (err) {
     if (rv === me && !signal.aborted) $('rvProg').textContent = 'Analisi interrotta: ' + (err.message === 'engine' ? 'il motore non si è caricato.' : err.message);
-  } finally { w?.terminate(); }
+  } finally {
+    if (failed) ws.forEach(w => w.terminate()); else giveEngines(f.engKey, ws);
+  }
 }
 function drawReview() {
   if (!rv) return;
@@ -848,8 +991,12 @@ $('out').addEventListener('click', async e => {
 });
 
 /* ---------- Avvio pagina ---------- */
-const hc = navigator.hardwareConcurrency || 2, defPar = Math.min(4, Math.max(1, hc - 1));
-$('par').innerHTML = [1, 2, 3, 4, 6, 8].filter(n => n <= Math.max(hc, 1)).map(n => `<option value="${n}"${n === defPar ? ' selected' : ''}>${n}${n === defPar ? ' (consigliato)' : ''}</option>`).join('') || '<option value="1">1</option>';
+const tuned = loadTune();
+$('par').innerHTML = `<option value="0" selected>Automatico: misura questo dispositivo${tuned ? ` (ora ${tuned.good})` : ''}</option>` +
+  [...Array(Math.max(deviceThreads, autoEngines)).keys()].map(i => `<option value="${i + 1}">${i + 1}</option>`).join('');
+$('parHint').textContent = `Questo dispositivo: ${deviceThreads} thread del processore. In automatico il sito parte con ${tunedEngines()} motori, ` +
+  `poi ne aggiunge e misura la velocità reale finché conviene (fino a ${Math.min(tuned?.ceiling ?? Infinity, deviceThreads - 1)}), e si ricorda il risultato. ` +
+  `Il numero di motori non cambia le brilliant trovate.`;
 try {
   const s = JSON.parse(localStorage.getItem('bf') || 'null');
   if (s) {
