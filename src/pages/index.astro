@@ -1,0 +1,136 @@
+---
+import '../styles/global.css';
+---
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Le tue mosse brillanti</title>
+<meta name="description" content="Inserisci un nickname di Chess.com o Lichess: ogni partita viene analizzata con Stockfish e i criteri di Brilliant Chess e restano solo le mosse brillanti, divise per anno e mese.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;800&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+</head>
+<body>
+<header class="band">
+ <div class="wrap">
+  <h1>Le tue mosse brillanti <b>!!</b></h1>
+  <p class="lead">Scrivi il tuo nickname: ogni tua partita viene analizzata da Stockfish con i criteri di <a href="https://wdeloo.github.io/Brilliant-Chess/" target="_blank" rel="noopener">Brilliant Chess</a>. Qui restano solo le tue mosse che quei criteri giudicano <strong>brilliant</strong>, divise per anno e per mese.</p>
+  <form id="f" autocomplete="off">
+   <label class="f">Sito
+    <div class="seg" role="radiogroup" aria-label="Sito">
+     <label><input type="radio" name="plat" value="chesscom" checked>Chess.com</label>
+     <label><input type="radio" name="plat" value="lichess">Lichess</label>
+    </div>
+   </label>
+   <label class="f">Nickname
+    <input type="text" id="user" name="user" placeholder="es. hikaru" required spellcheck="false" autocapitalize="off">
+   </label>
+   <label class="f">Periodo
+    <div class="seg" role="radiogroup" aria-label="Periodo">
+     <label><input type="radio" name="per" value="1">1 mese</label>
+     <label><input type="radio" name="per" value="3">3 mesi</label>
+     <label><input type="radio" name="per" value="12">1 anno</label>
+     <label><input type="radio" name="per" value="all" checked>Tutto</label>
+    </div>
+   </label>
+   <button class="btn" id="go" type="submit">Trova le brilliant</button>
+  </form>
+  <details class="opts">
+   <summary>Opzioni: motore, profondità, cadenze, periodo, archivio</summary>
+   <div class="optgrid">
+    <label class="f">Motore
+     <select id="eng">
+      <option value="sf19" selected>Stockfish 19 completo (consigliato)</option>
+      <option value="sf17bc">Stockfish 17 · identico al sito Brilliant Chess</option>
+      <option value="sf19lite">Stockfish 19 lite (veloce, meno preciso)</option>
+     </select>
+    </label>
+    <label class="f">Analisi (come su Brilliant Chess)
+     <select id="depth">
+      <option value="15">Quick · profondità 15 (più veloce)</option>
+      <option value="18" selected>Basic · profondità 18 (predefinita)</option>
+      <option value="21">Deep · profondità 21 (lenta)</option>
+     </select>
+    </label>
+    <div class="f" style="display:grid;gap:6px">Cadenze
+     <div class="chips" id="tc">
+      <label><input type="checkbox" value="bullet" checked>Bullet</label>
+      <label><input type="checkbox" value="blitz" checked>Blitz</label>
+      <label><input type="checkbox" value="rapid" checked>Rapid</label>
+      <label><input type="checkbox" value="slow" checked>Classica / Daily</label>
+     </div>
+    </div>
+    <label class="f">Periodo personalizzato: dal mese<input type="month" id="from"></label>
+    <label class="f">al mese (se compilati, sostituiscono il periodo)<input type="month" id="to"></label>
+    <label class="f">Partite analizzate in parallelo
+     <select id="par"></select>
+    </label>
+    <div class="f" style="display:grid;gap:6px">Velocità
+     <div class="chips"><label><input type="checkbox" id="smart" checked>Analisi rapida (consigliata)</label></div>
+     <span class="hint">Per le regole di Brilliant Chess una mossa può essere brilliant solo se è un sacrificio. Le partite senza nessun tuo sacrificio vengono saltate; nelle altre il motore si ferma dopo l'ultimo sacrificio. Le valutazioni sono identiche a quelle dell'analisi completa, quindi non si perde nessuna brilliant. Togli la spunta per analizzare ogni posizione.</span>
+    </div>
+   </div>
+  </details>
+  <div class="archrow">
+   <p class="hint" id="arch" aria-live="polite"></p>
+   <div class="acts">
+    <button type="button" id="exp" title="Scarica un file con tutte le partite analizzate in questo browser">Esporta analisi</button>
+    <button type="button" id="imp" title="Aggiungi le partite analizzate su un altro computer">Importa analisi</button>
+   </div>
+   <input type="file" id="impf" accept=".json,application/json" multiple hidden>
+  </div>
+  <div id="prog" aria-live="polite">
+   <div class="prow">
+    <div class="stats">
+     <span>Trovate <b id="sFound">0</b></span>
+     <span>Già in archivio <b id="sCache">0</b></span>
+     <span>Nuove analizzate <b id="sDone">0</b></span>
+     <span>In corso <b id="sAct">0</b></span>
+     <span>Tempo stimato <b id="sEta">—</b></span>
+    </div>
+    <button class="btn ghost" id="stop" type="button">Ferma</button>
+   </div>
+   <div class="bar"><i id="pbar"></i></div>
+   <div id="msg"></div>
+  </div>
+ </div>
+</header>
+
+<main class="band">
+ <div class="wrap" id="out">
+  <div class="empty"><h2>Nessuna ricerca ancora</h2>Inserisci il nickname qui sopra. Le brilliant compaiono qui man mano che le partite vengono analizzate, dalla più recente alla più vecchia.</div>
+ </div>
+</main>
+
+<footer class="band"><div class="wrap">Analisi: motori <a href="https://github.com/nmrugg/stockfish.js" target="_blank" rel="noopener">Stockfish.js</a> 19 lite (da unpkg) o 17 (dal sito di Brilliant Chess), GPLv3; regole di classificazione di <a href="https://github.com/wdeloo/Brilliant-Chess" target="_blank" rel="noopener">Brilliant Chess</a> di wdeloo (MIT). Partite dalle API pubbliche di Chess.com e Lichess. Tutto avviene nel tuo browser.</div></footer>
+
+<dialog id="rv" aria-labelledby="rvT">
+ <div class="rvh"><h2 id="rvT">Analisi della partita</h2><button type="button" id="rvX" aria-label="Chiudi">×</button></div>
+ <div class="rvb">
+  <div class="rvl">
+   <div id="rvBoard"></div>
+   <div class="rvnav">
+    <button type="button" data-n="first" aria-label="Inizio">«</button>
+    <button type="button" data-n="prev" aria-label="Mossa precedente">‹</button>
+    <button type="button" data-n="next" aria-label="Mossa successiva">›</button>
+    <button type="button" data-n="last" aria-label="Fine">»</button>
+   </div>
+   <p class="rvnow" id="rvNow"></p>
+  </div>
+  <div class="rvr">
+   <div id="rvProg"></div>
+   <svg id="rvGraph" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Valutazione lungo la partita"></svg>
+   <table class="rvsum" id="rvSum"></table>
+   <div class="rvmoves" id="rvMoves"></div>
+  </div>
+ </div>
+</dialog>
+
+<script>
+import '../scripts/app.js';
+</script>
+</body>
+</html>

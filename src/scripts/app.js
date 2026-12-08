@@ -1,0 +1,867 @@
+import { Chess } from 'chess.js';
+
+const BC = 'https://wdeloo.github.io/Brilliant-Chess/';
+const SF19 = 'https://unpkg.com/stockfish@19.0.1/bin/';
+const ENGINES = {
+  sf19: { name: 'Stockfish 19', js: SF19 + 'stockfish-19-single.js', wasm: SF19 + 'stockfish-19-single.wasm', parts: 0, size: 99169054, tag: '~sf19' },
+  sf19lite: { name: 'Stockfish 19 lite', js: SF19 + 'stockfish-19-lite-single.js', wasm: SF19 + 'stockfish-19-lite-single.wasm', parts: 0, size: 1845971, tag: '~sf19l' },
+  sf17bc: { name: 'Stockfish 17 di Brilliant Chess', js: BC + 'engine/stockfish-single.js', wasm: BC + 'engine/stockfish-single.wasm', parts: 6, size: 6 * 11572497, tag: '' },
+};
+const OPENINGS = BC + 'openings/openings.json';
+const HASH_MB = 1024;
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const MONTHS = ['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
+const TC_LABEL = {bullet:'Bullet',blitz:'Blitz',rapid:'Rapid',slow:'Classica',daily:'Daily'};
+
+const msg = (t, err) => { $('msg').textContent = t; $('msg').className = err ? 'err' : ''; };
+
+/* ---------- Porting fedele di src/engine/stockfish.ts (Brilliant Chess, MIT) ---------- */
+const invertColor = c => c === 'w' ? 'b' : 'w';
+
+function formatMove(line) {
+  const l = line.split('\n').filter(x => x.startsWith('bestmove'))[0];
+  const move = l?.split(/\s+/)[1];
+  if (move === '(none)') return { none: true };
+  return { movement: move ? [move.slice(0, 2), move.slice(2, 4)] : undefined, uci: move };
+}
+function formatStaticEval(line) {
+  const l = line.split('\n').filter(x => x.startsWith('info')).pop();
+  const f = l?.split(/\s+/);
+  return f?.slice(f.indexOf('score') + 1, f.indexOf('nodes'));
+}
+function getBestMove(program, depth, signal) {
+  program.postMessage(`go depth ${depth}`);
+  let staticEval;
+  return new Promise((resolve, reject) => {
+    let dog;
+    const arm = () => { clearTimeout(dog); dog = setTimeout(() => { cleanUp(); reject(new Error('timeout')); }, 180000); };
+    function cleanUp() { clearTimeout(dog); program.removeEventListener('message', read); signal.removeEventListener('abort', abort); }
+    function read(e) {
+      if (typeof e.data !== 'string') return;
+      arm();
+      const { movement, none, uci } = formatMove(e.data);
+      staticEval = formatStaticEval(e.data) ?? staticEval;
+      // Unica aggiunta: con "bestmove (none)" l'originale resterebbe in attesa per sempre.
+      if (movement || none) { cleanUp(); resolve({ staticEval: staticEval ?? [], uci: none ? undefined : uci }); }
+    }
+    function abort() { cleanUp(); reject(new Error('canceled')); }
+    signal.addEventListener('abort', abort);
+    program.addEventListener('message', read);
+    arm();
+  });
+}
+async function analyzeFen(program, fen, depth, signal) {
+  program.postMessage(`position fen ${fen}`);
+  return getBestMove(program, depth, signal);
+}
+
+/* Solo i rami che portano a "book", "brilliant" o altro: le regole delle brilliant sono copiate riga per riga. */
+function getMoveRating(staticEval, prev, fen, color, sacrifice, previousSacrifice, openings) {
+  for (let i = 0; i < 4; i++) if (prev[i] === undefined) prev[i] = [];
+  const winning = Number(staticEval[1]) < 0;
+  const getStandardRating = d => { let r = 'excellent'; if (d >= 0.4) r = 'good'; if (d >= 0.8) r = 'inaccuracy'; if (d >= 4) r = 'blunder'; return r; };
+  const keepMating = (m, pm, c) => c === 'w' ? m < pm : m > pm;
+  const prevAmount = n => { const cc = n % 2 === 0 ? 'b' : 'w'; return Number(prev[n][1]) / 100 * (color === cc ? -1 : 1); };
+  const staticEvalAmount = Number(staticEval[1]) / 100 * (color === 'w' ? -1 : 1);
+  const wasNotMate = n => prev[n][0] !== 'mate' && prev[n + 1][0] !== 'mate';
+  const isNotMateRelated = staticEval[0] !== 'mate' && prev[0][0] !== 'mate';
+  if (openings[fen]) return 'book';
+  const prevDiff = n => { const cc = n % 2 === 0 ? 'b' : 'w'; return color === cc ? prevAmount(n + 1) - prevAmount(n) : prevAmount(n) - prevAmount(n + 1); };
+  const prevRating = n => getStandardRating(prevDiff(n));
+  const evaluationDiff = color === 'w' ? prevAmount(0) - staticEvalAmount : staticEvalAmount - prevAmount(0);
+  const standardRating = getStandardRating(evaluationDiff);
+  const bad = r => r === 'inaccuracy' || r === 'blunder';
+  const previousBrilliant = wasNotMate(0) && previousSacrifice && prevRating(0) === 'excellent';
+  if (!previousBrilliant && isNotMateRelated && standardRating === 'excellent' && sacrifice &&
+      (bad(prevRating(0)) || (!bad(prevRating(1)) && bad(prevRating(2))))) return 'brilliant';
+  if (sacrifice && prev[0][0] !== 'mate' && staticEval[0] === 'mate' && winning) return 'brilliant';
+  if (sacrifice && prev[0][0] === 'mate' && staticEval[0] === 'mate' && keepMating(staticEvalAmount, prevAmount(0), color) && winning) return 'brilliant';
+  return 'other';
+}
+
+/* getMoveRating completo (tutti i giudizi), copiato riga per riga da Brilliant Chess: serve all'analisi della partita. */
+function rateFull(staticEval, prev, bestMoveSan, moveSan, fen, color, sacrifice, previousSacrifice, openings) {
+  for (let i = 0; i < 4; i++) if (prev[i] === undefined) prev[i] = [];
+  const winning = Number(staticEval[1]) < 0;
+  const previousWinig = Number(prev[0][1]) > 0;
+  const previousColor = invertColor(color);
+  const std = d => { let r = 'excellent'; if (d >= 0.4) r = 'good'; if (d >= 0.8) r = 'inaccuracy'; if (d >= 4) r = 'blunder'; return r; };
+  const losingGreat = (ev, pev, c) => { const G = 2; return c === 'w' ? pev >= G && ev < G : pev <= -G && ev > -G; };
+  const givingGreat = (ev, pev, c) => { const G = -2; return c === 'w' ? pev >= G && ev < G : pev <= -G && ev > -G; };
+  const keepMating = (m, pm, c) => c === 'w' ? m < pm : m > pm;
+  const advanceMate = (m, pm, c) => c === 'w' ? m > pm : m < pm;
+  const pa = n => { const cc = n % 2 === 0 ? 'b' : 'w'; return Number(prev[n][1]) / 100 * (color === cc ? -1 : 1); };
+  const sea = Number(staticEval[1]) / 100 * (color === 'w' ? -1 : 1);
+  const wnm = n => prev[n][0] !== 'mate' && prev[n + 1][0] !== 'mate';
+  const inmr = staticEval[0] !== 'mate' && prev[0][0] !== 'mate';
+  if (openings[fen]) return 'book';
+  const pd = n => { const cc = n % 2 === 0 ? 'b' : 'w'; return color === cc ? pa(n + 1) - pa(n) : pa(n) - pa(n + 1); };
+  const pr = n => std(pd(n));
+  const evaluationDiff = color === 'w' ? pa(0) - sea : sea - pa(0);
+  const sr = std(evaluationDiff);
+  const bad = r => r === 'inaccuracy' || r === 'blunder';
+  const previousMistake = wnm(0) && wnm(1) && pr(0) === 'inaccuracy' && pd(0) >= 1.2 && (losingGreat(pa(0), pa(1), previousColor) || givingGreat(pa(0), pa(1), previousColor));
+  const previousPreviousMistake = wnm(1) && wnm(2) && pr(1) === 'inaccuracy' && pd(1) >= 1.2 && (losingGreat(pa(1), pa(2), color) || givingGreat(pa(1), pa(2), color));
+  const previousMiss = wnm(0) && (previousPreviousMistake || pr(1) === 'blunder') && bad(pr(0)) && (pd(0) <= pd(1) + 0.5);
+  const previousBrilliant = wnm(0) && previousSacrifice && pr(0) === 'excellent';
+  if (!previousBrilliant && inmr && sr === 'excellent' && sacrifice && (bad(pr(0)) || (!bad(pr(1)) && bad(pr(2))))) return 'brilliant';
+  if (sacrifice && prev[0][0] !== 'mate' && staticEval[0] === 'mate' && winning) return 'brilliant';
+  if (sacrifice && prev[0][0] === 'mate' && staticEval[0] === 'mate' && keepMating(sea, pa(0), color) && winning) return 'brilliant';
+  if (!previousMiss && wnm(0) && inmr && sr === 'excellent' && (previousMistake || pr(0) === 'blunder')) return 'great';
+  if (bestMoveSan === moveSan) return 'best';
+  if (staticEval[0] === 'mate' && !staticEval[1]) return 'excellent';
+  if (prev[0][0] !== 'mate' && staticEval[0] === 'mate' && winning) return 'excellent';
+  if (prev[0][0] === 'mate' && staticEval[0] === 'mate' && keepMating(sea, pa(0), color) && winning) return 'excellent';
+  if (prev[0][0] === 'mate' && staticEval[0] === 'mate' && !keepMating(sea, pa(0), color) && winning) return 'good';
+  if (prev[0][0] === 'mate' && staticEval[0] === 'mate' && advanceMate(sea, pa(0), color) && !winning) return 'good';
+  if (prev[0][0] === 'mate' && staticEval[0] !== 'mate' && previousWinig) return 'miss';
+  if (!previousMiss && inmr && (previousMistake || pr(0) === 'blunder') && bad(sr) && (evaluationDiff <= pd(0) + 0.5)) return 'miss';
+  if (inmr && sr === 'inaccuracy' && evaluationDiff >= 1.2 && losingGreat(sea, pa(0), color)) return 'mistake';
+  if (inmr && sr === 'inaccuracy' && evaluationDiff >= 1.2 && givingGreat(sea, pa(0), color)) return 'mistake';
+  if (prev[0][0] !== 'mate' && staticEval[0] === 'mate' && !winning && (color === 'w' ? pa(0) <= -2 : pa(0) >= 2)) return 'mistake';
+  if ((prev[0][0] !== 'mate' && staticEval[0] === 'mate' && !winning) || (prev[0][0] === 'mate' && staticEval[0] === 'mate' && !winning && previousWinig)) return 'blunder';
+  return sr;
+}
+function uciToSan(uci, fen) {
+  if (!uci) return '';
+  try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return ''; }
+}
+
+function getAttackersDefenders(chess, color, to) {
+  const attackers = chess.attackers(to, invertColor(color));
+  const legalAttackers = attackers.filter(a => chess.moves({ verbose: true }).findIndex(m => m.from === a && m.to === to) !== -1);
+  const legalAttackersPieces = legalAttackers.map(a => chess.get(a));
+  let defenders, legalDefenders;
+  if (attackers.length === 1) {
+    const t = new Chess(chess.fen());
+    try { t.move({ from: attackers[0], to }); } catch {}
+    defenders = t.attackers(to, color);
+    legalDefenders = defenders.filter(d => t.moves({ verbose: true }).findIndex(m => m.from === d && m.to === to) !== -1);
+  } else {
+    defenders = chess.attackers(to, color);
+    legalDefenders = defenders.filter(d => {
+      for (const a of legalAttackers) {
+        const t = new Chess(chess.fen());
+        try { t.move({ from: a, to }); } catch {}
+        if (t.moves({ verbose: true }).findIndex(m => m.from === d && m.to === to) === -1) return false;
+      }
+      return true;
+    });
+  }
+  return { attackers: { pieces: legalAttackersPieces, length: legalAttackers.length }, defenders: { length: legalDefenders.length } };
+}
+function couldBeSaved(chess, square, color) {
+  if (!chess.attackers(square, color).length) {
+    for (const m of chess.moves({ verbose: true })) if (m.from !== square) return true;
+  } else {
+    for (const m of chess.moves({ verbose: true, square })) {
+      const t = new Chess(m.after);
+      if (!t.attackers(m.to, color).length) return true;
+    }
+  }
+  return false;
+}
+function isSacrifice(move) {
+  const chess = new Chess(move.after), before = new Chess(move.before);
+  const sac = [];
+  for (const row of chess.board()) for (const sq of row) {
+    if (!sq || sq.type === 'p' || sq.color !== move.color) continue;
+    const { attackers, defenders } = getAttackersDefenders(chess, move.color, sq.square);
+    if (!defenders.length && attackers.length && (!move.captured || move.captured === 'p')) { sac.push(sq); continue; }
+    if ((sq.type === 'n' || sq.type === 'b') && !move.captured && attackers.pieces.findIndex(p => p?.type === 'p') !== -1) { sac.push(sq); continue; }
+    if (sq.type === 'r' && attackers.length && (move.captured !== 'r' && move.captured !== 'q') && !(attackers.length === 1 && (attackers.pieces[0]?.type === 'q' || attackers.pieces[0]?.type === 'r') && defenders.length) && !(defenders.length && (move.captured === 'n' || move.captured === 'b'))) { sac.push(sq); continue; }
+    if (sq.type === 'q' && attackers.length && move.captured !== 'q' && !(attackers.length === 1 && attackers.pieces[0]?.type === 'q' && defenders.length) && !(attackers.length === 1 && attackers.pieces[0]?.type === 'r' && move.captured === 'r' && defenders.length)) { sac.push(sq); continue; }
+  }
+  for (const sq of sac) {
+    const b = before.get(sq.square)?.color === chess.get(sq.square)?.color && before.get(sq.square)?.type === chess.get(sq.square)?.type ? sq.square : move.from;
+    if (couldBeSaved(before, b, invertColor(move.color))) return true;
+  }
+  return false;
+}
+const isForced = move => new Chess(move.before).moves().length === 1;
+function waitTillReady(engine, signal, ms = 120000) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { clean(); reject(new Error('timeout')); }, ms);
+    function clean() { clearTimeout(t); engine.removeEventListener('message', ok); signal?.removeEventListener('abort', ab); }
+    function ok(e) { if (e.data === 'readyok') { clean(); resolve(true); } }
+    function ab() { clean(); reject(new Error('canceled')); }
+    signal?.addEventListener('abort', ab);
+    engine.addEventListener('message', ok);
+    engine.postMessage('isready');
+  });
+}
+
+/* Equivalente di parsePGN: analizza ogni posizione nello stesso ordine e restituisce le mosse "brilliant" del giocatore. */
+async function analyzeGame(engine, game, depth, openings, signal, smart, stats) {
+  const chess = new Chess();
+  chess.loadPgn(game.pgn.replace(/^%.*/gm, ''));
+  const history = chess.history({ verbose: true });
+  const hd = chess.header(), mine = game.color === 'w' ? hd.White : hd.Black;
+  if (game.me && mine && mine.toLowerCase() !== String(game.me).toLowerCase()) throw new Error('color');
+  if (smart) return analyzeSmart(engine, game, history, depth, openings, signal, stats);
+  stats.pos += history.length + 1;
+  engine.postMessage('stop'); engine.postMessage('ucinewgame');
+  await waitTillReady(engine, signal);
+  let prevEvals = [], prevSac = false;
+  const found = [];
+  for (let i = 0; i < history.length; i++) {
+    if (signal.aborted) throw new Error('canceled');
+    const move = history[i];
+    if (i === 0) { const r = await analyzeFen(engine, move.before, depth, signal); prevEvals = [r.staticEval]; prevSac = false; }
+    chess.load(move.after);
+    let sacrifice, staticEval, forced;
+    if (chess.isCheckmate()) { sacrifice = false; staticEval = ['mate']; forced = false; }
+    else {
+      sacrifice = move.promotion ? false : isSacrifice(move);
+      ({ staticEval } = await analyzeFen(engine, move.after, depth, signal));
+      forced = isForced(move);
+    }
+    const rating = forced ? 'forced' : getMoveRating(staticEval, prevEvals, move.after, move.color, sacrifice, prevSac, openings);
+    if (rating === 'brilliant' && move.color === game.color)
+      found.push({ ply: i + 1, san: move.san, from: move.from, to: move.to, fen: move.after });
+    prevEvals = [staticEval, ...prevEvals];
+    prevSac = sacrifice;
+  }
+  return found;
+}
+
+/* Analisi rapida, verdetto identico all'analisi completa.
+   1) In getMoveRating tutte e tre le regole "brilliant" richiedono sacrifice === true, e isSacrifice non usa il motore:
+      le partite senza nessuna mossa-sacrificio del giocatore non possono contenere brilliant e vengono saltate.
+   2) Nelle altre il motore analizza le posizioni nello stesso ordine dell'analisi completa (dopo ucinewgame),
+      dall'inizio fino all'ultima mossa-sacrificio: la ricerca a profondità fissa su un solo thread è deterministica,
+      quindi ogni valutazione è identica a quella che darebbe l'analisi completa. Si salta solo la coda della partita,
+      che non serve a giudicare nessuna mossa candidata. */
+async function analyzeSmart(engine, game, H, depth, openings, signal, stats) {
+  const sac = new Map();
+  const sacOf = j => {
+    if (j < 0) return false;
+    if (!sac.has(j)) { const m = H[j]; sac.set(j, m.promotion || new Chess(m.after).isCheckmate() ? false : isSacrifice(m)); }
+    return sac.get(j);
+  };
+  const cands = [];
+  for (let i = 0; i < H.length; i++) {
+    const m = H[i];
+    if (m.color !== game.color || openings[m.after] || isForced(m)) continue;
+    if (sacOf(i)) cands.push(i);
+  }
+  if (!cands.length) { stats.skipped += H.length + 1; stats.gamesSkipped++; return []; }
+  const last = cands[cands.length - 1];
+  const need = []; for (let j = -1; j <= last; j++) need.push(j);
+  engine.postMessage('stop'); engine.postMessage('ucinewgame');
+  await waitTillReady(engine, signal);
+  const E = new Map();
+  for (const j of need) {
+    if (signal.aborted) throw new Error('canceled');
+    const fen = j === -1 ? H[0].before : H[j].after;
+    E.set(j, new Chess(fen).isCheckmate() ? ['mate'] : (await analyzeFen(engine, fen, depth, signal)).staticEval);
+  }
+  stats.pos += need.length; stats.skipped += H.length + 1 - need.length;
+  const found = [];
+  for (const i of cands) {
+    const prev = [];
+    for (let k = 0; k < 4; k++) if (i - 1 - k >= -1) prev[k] = E.get(i - 1 - k);
+    const m = H[i];
+    if (getMoveRating(E.get(i), prev, m.after, m.color, true, sacOf(i - 1), openings) === 'brilliant')
+      found.push({ ply: i + 1, san: m.san, from: m.from, to: m.to, fen: m.after });
+  }
+  return found;
+}
+
+/* ---------- Motore: Stockfish 17 caricato dal sito di Brilliant Chess ---------- */
+/* Il file .wasm del motore viene scaricato una sola volta qui (con la barra di avanzamento) e passato ai motori:
+   così 4 motori non scaricano 4 volte gli stessi ~100 MB. */
+const engineFiles = {};
+async function loadEngineParts(eng) {
+  if (engineFiles[eng.wasm]) return engineFiles[eng.wasm];
+  const urls = eng.parts ? [...Array(eng.parts).keys()].map(i => eng.wasm.replace(/\.wasm$/, `-part-${i}.wasm`)) : [eng.wasm];
+  let got = 0;
+  const show = () => { msg(`Scarico ${eng.name}: ${(got / 1048576).toFixed(0)} / ${(eng.size / 1048576).toFixed(0)} MB (solo la prima volta, poi resta in cache)`); $('pbar').style.width = Math.min(100, got / eng.size * 100).toFixed(1) + '%'; };
+  const blobs = await Promise.all(urls.map(async url => {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error('engine');
+    const rd = r.body.getReader(), chunks = [];
+    for (;;) { const { done, value } = await rd.read(); if (done) break; chunks.push(value); got += value.length; show(); }
+    return [url, new Blob(chunks, { type: 'application/wasm' })];
+  }));
+  return engineFiles[eng.wasm] = Object.fromEntries(blobs);
+}
+const WORKER_SRC = `
+let files = null; const realFetch = self.fetch.bind(self);
+self.fetch = (req, init) => {
+  const url = typeof req === 'string' ? req : req.url;
+  const b = files && files[url];
+  return b ? Promise.resolve(new Response(b, { headers: { 'Content-Type': 'application/wasm' } })) : realFetch(req, init);
+};
+self.onmessage = e => { files = e.data.parts; self.onmessage = null; importScripts(e.data.src); };`;
+const workerUrl = URL.createObjectURL(new Blob([WORKER_SRC], { type: 'text/javascript' }));
+async function createEngine(eng, parts) {
+  const w = new Worker(workerUrl + '#' + encodeURIComponent(eng.wasm));
+  w.postMessage({ parts, src: eng.js });
+  await waitTillReady(w, null, 90000);
+  // Stesse impostazioni di prepareStockfish/setHashValue del sito: Threads = core, Hash = 1/4 della memoria stimata (1024 MB su PC), ridotto se manca memoria.
+  w.postMessage('uci');
+  w.postMessage(`setoption name Threads value ${navigator.hardwareConcurrency ?? 1}`);
+  let hash = HASH_MB;
+  const reduce = () => { hash -= 50; w.postMessage(`setoption name Hash value ${hash}`); if (hash - 50 < 0) w.removeEventListener('error', reduce); };
+  w.addEventListener('error', reduce);
+  setTimeout(() => w.removeEventListener('error', reduce), 2000);
+  w.postMessage(`setoption name Hash value ${hash}`);
+  await waitTillReady(w, null, 30000);
+  return w;
+}
+
+/* ---------- Archivio locale (IndexedDB) ---------- */
+let dbp;
+function db() {
+  return dbp ??= new Promise((res, rej) => {
+    const r = indexedDB.open('brilliant-finder', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('games', { keyPath: 'key' });
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+async function cacheAll(prefix) {
+  try {
+    const d = await db();
+    return await new Promise((res, rej) => {
+      const q = d.transaction('games').objectStore('games').getAll(IDBKeyRange.bound(prefix, prefix + '￿'));
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    });
+  } catch { return []; }
+}
+async function cachePut(...recs) {
+  try {
+    const d = await db();
+    await new Promise((res, rej) => {
+      const tx = d.transaction('games', 'readwrite'), st = tx.objectStore('games');
+      for (const r of recs) st.put(r);
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+    });
+    return true;
+  } catch { return false; }
+}
+async function cacheDel(key) {
+  try { const d = await db(); d.transaction('games', 'readwrite').objectStore('games').delete(key); } catch {}
+}
+
+/* ---------- Partite dalle API pubbliche ---------- */
+function speedOf(tc) { return tc === 'bullet' || tc === 'ultraBullet' ? 'bullet' : tc === 'blitz' ? 'blitz' : tc === 'rapid' ? 'rapid' : 'slow'; }
+async function getJSON(url) {
+  for (let i = 0; i < 6; i++) {
+    let r;
+    try { r = await fetch(url); } catch { r = { status: 429 }; } // un 429 senza intestazioni CORS appare come errore di rete
+    if (r.status === 429 || r.status >= 500) { await new Promise(s => setTimeout(s, 3000 * (i + 1))); continue; }
+    if (r.status === 404) throw new Error('notfound');
+    if (!r.ok) throw new Error('http ' + r.status);
+    return r.json();
+  }
+  throw new Error('ratelimit');
+}
+async function* chesscomGames(user, R) {
+  const { archives } = await getJSON(`https://api.chess.com/pub/player/${encodeURIComponent(user)}/games/archives`);
+  let myUuid = null; // codice permanente del giocatore: resta uguale anche se l'account cambia nome
+  for (const url of archives.slice().reverse()) {
+    const [y, m] = url.split('/').slice(-2).map(Number);
+    if (new Date(y, m, 1).getTime() <= R.since) break;
+    if (new Date(y, m - 1, 1).getTime() >= R.until) continue;
+    const { games } = await getJSON(url);
+    const cnt = new Map();
+    for (const g of games) {
+      for (const s of [g.white, g.black]) {
+        if (s.uuid) cnt.set(s.uuid, (cnt.get(s.uuid) || 0) + 1);
+        if (!myUuid && s.uuid && s.username?.toLowerCase() === user) myUuid = s.uuid;
+      }
+    }
+    // Nell'archivio di un giocatore lui compare in ogni partita: è l'uuid più frequente del mese.
+    const top = [...cnt].sort((a, b) => b[1] - a[1]);
+    const owner = top.length && top[0][1] >= 2 && (top.length < 2 || top[0][1] > top[1][1]) ? top[0][0] : null;
+    for (const g of games.slice().reverse()) {
+      if (g.rules !== 'chess' || !g.pgn) continue;
+      if (g.end_time * 1000 < R.since || g.end_time * 1000 >= R.until) continue;
+      const isMe = s => (myUuid && s.uuid === myUuid) || s.username?.toLowerCase() === user;
+      let white = isMe(g.white), black = isMe(g.black);
+      if (!white && !black && owner) { white = g.white.uuid === owner; black = g.black.uuid === owner; }
+      const id = g.url.split('/').slice(-2).join('-');
+      if (white === black) { yield { id, url: g.url, color: null }; continue; } // colore incerto: partita saltata
+      const me = white ? g.white : g.black, op = white ? g.black : g.white;
+      yield { id, url: g.url, pgn: g.pgn, ts: g.end_time * 1000, me: me.username,
+        color: white ? 'w' : 'b', speed: speedOf(g.time_class), tcName: g.time_class === 'daily' ? 'daily' : speedOf(g.time_class),
+        opp: op.username, oppR: op.rating, myR: me.rating,
+        res: me.result === 'win' ? 'w' : op.result === 'win' ? 'l' : 'd' };
+    }
+  }
+}
+async function* lichessGames(user, R) {
+  let q = 'pgnInJson=true&clocks=false&evals=false&opening=false';
+  if (R.since > 0) q += '&since=' + R.since;
+  if (isFinite(R.until)) q += '&until=' + R.until;
+  const r = await fetch(`https://lichess.org/api/games/user/${encodeURIComponent(user)}?${q}`, { headers: { Accept: 'application/x-ndjson' } });
+  if (r.status === 404) throw new Error('notfound');
+  if (!r.ok) throw new Error('http ' + r.status);
+  const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  for (;;) {
+    const { done, value } = await rd.read();
+    if (value) buf += value;
+    const lines = buf.split('\n'); buf = done ? '' : lines.pop();
+    for (const ln of lines) {
+      if (!ln.trim()) continue;
+      const g = JSON.parse(ln);
+      if (g.variant !== 'standard' || !g.pgn || g.status === 'aborted' || g.status === 'noStart') continue;
+      const white = g.players.white.user?.id === user, black = g.players.black.user?.id === user;
+      if (white === black) { yield { id: g.id, url: `https://lichess.org/${g.id}`, color: null }; continue; }
+      const me = white ? g.players.white : g.players.black, op = white ? g.players.black : g.players.white;
+      yield { id: g.id, url: `https://lichess.org/${g.id}${white ? '' : '/black'}`, pgn: g.pgn, ts: g.createdAt, me: me.user?.name,
+        color: white ? 'w' : 'b', speed: speedOf(g.speed), tcName: g.speed === 'correspondence' ? 'daily' : speedOf(g.speed),
+        opp: op.user?.name ?? (op.aiLevel ? 'Stockfish lv ' + op.aiLevel : 'Anonimo'), oppR: op.rating, myR: me.rating,
+        res: !g.winner ? 'd' : (g.winner === 'white') === white ? 'w' : 'l' };
+    }
+    if (done) break;
+  }
+}
+
+/* ---------- Esecuzione ---------- */
+let run = null;
+let shown = { key: '', list: [], analyzed: 0 };
+
+function getRange(per) {
+  const from = $('from').value, to = $('to').value;
+  const mlabel = v => { const [y, m] = v.split('-').map(Number); return `${MONTHS[m - 1].toLowerCase()} ${y}`; };
+  if (from || to) {
+    const [ty, tm] = to ? to.split('-').map(Number) : [];
+    return { since: from ? new Date(from + '-01T00:00:00').getTime() : 0, until: to ? new Date(ty, tm, 1).getTime() : Infinity,
+      label: from && to ? `da ${mlabel(from)} a ${mlabel(to)}` : from ? `da ${mlabel(from)}` : `fino a ${mlabel(to)}` };
+  }
+  if (per === 'all') return { since: 0, until: Infinity, label: 'in tutta la storia' };
+  const d = new Date(); d.setMonth(d.getMonth() - +per);
+  return { since: d.getTime(), until: Infinity, label: { 1: "nell'ultimo mese", 3: 'negli ultimi 3 mesi', 12: "nell'ultimo anno" }[per] };
+}
+function fmtTime(s) { if (!isFinite(s) || s <= 0) return '—'; const h = Math.floor(s / 3600), m = Math.round(s % 3600 / 60); return h ? `${h} h ${m} min` : `${Math.max(1, m)} min`; }
+function updateStats() {
+  if (!run) return;
+  const done = run.cached + run.done;
+  $('sFound').textContent = run.found; $('sCache').textContent = run.cached; $('sDone').textContent = run.done; $('sAct').textContent = run.active;
+  $('pbar').style.width = (run.found ? done / run.found * 100 : 0).toFixed(1) + '%';
+  const el = (performance.now() - run.t0) / 1000;
+  const rate = run.done / el;
+  $('sEta').textContent = run.listed && run.done >= 2 ? fmtTime((run.found - done) / rate) : (run.listed ? '—' : 'calcolo…');
+}
+
+function readForm() {
+  const plat = document.querySelector('[name=plat]:checked').value;
+  const user = $('user').value.trim().toLowerCase();
+  const depth = +$('depth').value, per = document.querySelector('[name=per]:checked').value;
+  const speeds = new Set([...document.querySelectorAll('#tc input:checked')].map(i => i.value));
+  const engKey = ENGINES[$('eng').value] ? $('eng').value : 'sf19', eng = ENGINES[engKey];
+  // Ogni motore ha il suo archivio: le valutazioni di motori diversi non si mescolano.
+  return { plat, user, depth, per, speeds, R: getRange(per), par: +$('par').value, smart: $('smart').checked, engKey, eng,
+    ok: /^[a-z0-9_-]{2,30}$/.test(user), prefix: `${plat}|${user}|${depth}${eng.tag}|` };
+}
+/* Carica dall'archivio le partite già analizzate e le mostra subito, senza avviare il motore. */
+async function loadView(f) {
+  const cached = await cacheAll(f.prefix);
+  const inView = g => g.ts >= f.R.since && g.ts < f.R.until && f.speeds.has(g.tc === 'daily' ? 'slow' : g.tc);
+  const vis = cached.filter(r => inView(r.g));
+  shown = { list: vis.flatMap(r => r.br.map(b => ({ ...b, g: r.g, k: r.key }))), games: vis.map(r => r.g), label: f.R.label, user: f.user };
+  $('arch').textContent = cached.length
+    ? `In archivio per ${f.user} (${f.eng.name}, profondità ${f.depth}): ${cached.length} partite già analizzate, ${vis.length} nel periodo scelto. Non verranno rifatte.`
+    : (f.user ? `Nessuna partita di ${f.user} in archivio con ${f.eng.name} a profondità ${f.depth}.` : '');
+  return cached;
+}
+let viewT = 0;
+function showArchive() {
+  clearTimeout(viewT);
+  viewT = setTimeout(async () => {
+    if (run) return;
+    const f = readForm();
+    if (!f.ok) { $('arch').textContent = ''; return; }
+    await loadView(f); render(f.user, f.plat);
+  }, 300);
+}
+
+async function start(e) {
+  e.preventDefault();
+  if (run) return;
+  const f = readForm();
+  const { plat, user, depth, speeds, par, R, prefix, smart } = f;
+  if (!f.ok) { $('prog').classList.add('on'); msg('Il nickname può contenere solo lettere, numeri, "_" e "-".', true); return; }
+  try { localStorage.setItem('bf', JSON.stringify({ plat, user, depth, par, per: f.per, smart, eng2: f.engKey })); } catch {}
+  try { navigator.storage?.persist?.(); } catch {}
+
+  const cached = await loadView(f);
+  const seen = new Map(cached.map(r => [r.id, r]));
+  const ctrl = new AbortController();
+  const stats = { pos: 0, skipped: 0, gamesSkipped: 0 };
+  run = { ctrl, found: 0, done: 0, cached: 0, unknown: 0, active: 0, listed: false, t0: performance.now(), queue: [], waiters: [], engines: [] };
+  $('go').disabled = true; $('stop').disabled = false; $('prog').classList.add('on'); msg('');
+  updateStats(); render(user, plat);
+  let wake; try { wake = await navigator.wakeLock?.request('screen'); } catch {}
+
+  const push = g => { const w = run.waiters.shift(); if (w) w(g); else run.queue.push(g); };
+  const next = () => run.queue.length ? Promise.resolve(run.queue.shift()) : run.listed || ctrl.signal.aborted ? Promise.resolve(null) : new Promise(r => run.waiters.push(r));
+
+  try {
+    const [parts, openings] = await Promise.all([loadEngineParts(f.eng), fetch(OPENINGS).then(r => r.json())]);
+    if (ctrl.signal.aborted) throw new Error('canceled');
+    msg(`Avvio di ${f.eng.name}…`);
+    run.engines.push(await createEngine(f.eng, parts));
+    const more = await Promise.allSettled([...Array(par - 1)].map(() => createEngine(f.eng, parts)));
+    for (const m of more) if (m.status === 'fulfilled') run.engines.push(m.value);
+    if (ctrl.signal.aborted) throw new Error('canceled');
+    msg(`Analisi in corso con ${run.engines.length} ${run.engines.length > 1 ? 'motori' : 'motore'}. Puoi lasciare la pagina aperta in un'altra scheda.`);
+
+    const producer = (async () => {
+      try {
+        const gen = plat === 'chesscom' ? chesscomGames(user, R) : lichessGames(user, R);
+        const drop = url => {
+          shown.list = shown.list.filter(b => b.g.url !== url); shown.games = shown.games.filter(x => x.url !== url); render(user, plat);
+        };
+        for await (const g of gen) {
+          if (ctrl.signal.aborted) break;
+          const old = seen.get(g.id);
+          if (!g.color) { // non si sa con certezza con che colore hai giocato: meglio saltarla che attribuirti mosse altrui
+            run.unknown++;
+            if (old) { drop(old.g.url); cacheDel(prefix + g.id); seen.delete(g.id); }
+            continue;
+          }
+          if (!speeds.has(g.speed)) continue;
+          run.found++;
+          if (old && old.g.color === g.color) { run.cached++; updateStats(); continue; }
+          if (old) { drop(old.g.url); seen.delete(g.id); } // in archivio con il colore sbagliato: si rianalizza
+          push(g); updateStats();
+        }
+      } catch (err) {
+        if (err.message === 'notfound') msg(`Nessun giocatore "${user}" su ${plat === 'chesscom' ? 'Chess.com' : 'Lichess'}.`, true);
+        else if (!ctrl.signal.aborted) msg('Errore nello scaricare le partite: ' + err.message, true);
+      } finally {
+        run.listed = true; run.waiters.splice(0).forEach(w => w(null)); updateStats();
+      }
+    })();
+
+    const loop = async idx => {
+      for (;;) {
+        const g = await next();
+        if (!g || ctrl.signal.aborted) return;
+        run.active++; updateStats();
+        try {
+          const br = await analyzeGame(run.engines[idx], g, depth, openings, ctrl.signal, smart, stats);
+          const meta = { url: g.url, ts: g.ts, color: g.color, me: g.me, tc: g.tcName, opp: g.opp, oppR: g.oppR, myR: g.myR, res: g.res, pgn: br.length ? g.pgn : undefined };
+          if (!await cachePut({ key: prefix + g.id, id: g.id, g: meta, br }) && !run.warned) { run.warned = true; msg('Attenzione: il browser non permette di salvare l\'archivio (navigazione in incognito?). I risultati si perderanno chiudendo la pagina.', true); }
+          if (smart && stats.pos + stats.skipped && !$('msg').classList.contains('err')) msg(`Analisi rapida con ${run.engines.length} ${run.engines.length > 1 ? 'motori' : 'motore'}: ${stats.gamesSkipped} partite senza alcun tuo sacrificio saltate, ${stats.skipped} posizioni su ${stats.pos + stats.skipped} non necessarie (${Math.round(stats.skipped / (stats.pos + stats.skipped) * 100)}%). Ogni partita è salvata appena finita.`);
+          seen.set(g.id, true);
+          shown.games.push(meta);
+          if (br.length) shown.list.push(...br.map(b => ({ ...b, g: meta, k: prefix + g.id })));
+          render(user, plat);
+          run.done++;
+        } catch (err) {
+          if (ctrl.signal.aborted) return;
+          if (err.message === 'timeout') {
+            try { run.engines[idx].terminate(); } catch {}
+            try { run.engines[idx] = await createEngine(f.eng, parts); } catch { return; }
+          }
+          run.done++; // partita non leggibile o motore bloccato: saltata
+        } finally { run.active--; updateStats(); }
+      }
+    };
+    await Promise.all(run.engines.map((_, i) => loop(i)));
+    await producer;
+    if (!ctrl.signal.aborted && !$('msg').classList.contains('err')) msg(`Finito: ${run.found} partite controllate, ${shown.list.length} brilliant trovate.` +
+      (run.unknown ? ` ${run.unknown} partite saltate perché non risulta con certezza con quale colore giocavi.` : ''));
+  } catch (err) {
+    if (err.message === 'engine' || err.message === 'timeout') msg('Il motore non si è avviato. Ricarica la pagina e riprova (serve una connessione a internet).', true);
+    else if (err.message !== 'canceled') msg('Errore: ' + err.message, true);
+  } finally {
+    run.engines.forEach(w => w.terminate());
+    try { wake?.release(); } catch {}
+    run = null; $('go').disabled = false; $('stop').disabled = true;
+    await loadView(f);
+    render(user, plat);
+  }
+}
+
+/* ---------- Copia di sicurezza dell'archivio ---------- */
+$('exp').addEventListener('click', async () => {
+  const all = await cacheAll('');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ app: 'brilliant-finder', v: 1, games: all })], { type: 'application/json' }));
+  const d = new Date(); a.download = `analisi-brilliant-${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}.json`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  $('arch').textContent = `Esportate ${all.length} partite analizzate (tutti i nickname e i motori). Trovi il file tra i download del browser.`;
+});
+$('imp').addEventListener('click', () => $('impf').click());
+$('impf').addEventListener('change', async e => {
+  const files = [...e.target.files]; e.target.value = ''; if (!files.length) return;
+  if (run) { $('arch').textContent = 'Ferma prima l\'analisi in corso, poi importa.'; return; }
+  try {
+    const have = new Set((await cacheAll('')).map(r => r.key));
+    let recs = [];
+    for (const file of files) {
+      const data = JSON.parse(await file.text());
+      recs.push(...(data.games || []).filter(r => typeof r?.key === 'string' && typeof r.id === 'string' && r.g && typeof r.g.ts === 'number' && Array.isArray(r.br)));
+    }
+    if (!recs.length) throw new Error();
+    const fresh = recs.filter(r => !have.has(r.key)).length;
+    if (!await cachePut(...recs)) throw new Error();
+    $('arch').textContent = `Analisi importata: ${recs.length} partite lette, ${fresh} nuove per questo browser. Le altre c'erano già.`;
+    setTimeout(showArchive, 2500);
+  } catch { $('arch').textContent = 'Questo file non è un\'analisi esportata da questa pagina.'; }
+});
+function stop() {
+  if (!run) return;
+  run.ctrl.abort(); run.waiters.splice(0).forEach(w => w(null));
+  msg('Fermato. Le partite già analizzate sono salvate: premi di nuovo "Trova le brilliant" per riprendere.');
+}
+
+/* ---------- Disegno dei risultati ---------- */
+const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
+function boardHTML(fen, from, to, flip, badge = { t: '!!' }) {
+  const cells = [];
+  fen.split(' ')[0].split('/').forEach((row, r) => {
+    let c = 0;
+    for (const ch of row) {
+      if (/\d/.test(ch)) { for (let k = 0; k < +ch; k++, c++) cells.push({ sq: 'abcdefgh'[c] + (8 - r), r, c }); }
+      else { cells.push({ sq: 'abcdefgh'[c] + (8 - r), r, c, p: ch }); c++; }
+    }
+  });
+  if (flip) cells.reverse();
+  return '<div class="board" aria-hidden="true">' + cells.map(x => {
+    const cls = ((x.r + x.c) % 2 ? 'd' : 'l') + (x.sq === from || x.sq === to ? ' h' : '');
+    const pc = x.p ? `<b class="${x.p === x.p.toUpperCase() ? 'pw' : 'pb'}">${GLYPH[x.p.toLowerCase()]}︎</b>` : '';
+    return `<span class="${cls}">${pc}${x.sq === to && badge ? `<i class="bb"${badge.c ? ` style="background:${badge.c};color:#fff"` : ''}>${badge.t}</i>` : ''}</span>`;
+  }).join('') + '</div>';
+}
+function card(b, plat) {
+  const g = b.g, d = new Date(g.ts);
+  const n = Math.ceil(b.ply / 2), num = b.ply % 2 ? `${n}.` : `${n}…`;
+  const link = plat === 'lichess' ? `${g.url}#${b.ply}` : g.url;
+  const res = { w: ['w', 'Vinta'], l: ['l', 'Persa'], d: ['', 'Patta'] }[g.res];
+  return `<article class="card">${boardHTML(b.fen, b.from, b.to, g.color === 'b')}
+   <div class="mv"><b>${esc(num)} ${esc(b.san)}<em>!!</em></b><span class="res ${res[0]}">${res[1]}</span></div>
+   <div class="meta">Mossa di <strong>${esc(g.me || shown.user)}</strong> col ${g.color === 'w' ? 'Bianco' : 'Nero'}<br>contro ${esc(g.opp)}${g.oppR ? ' (' + esc(g.oppR) + ')' : ''}<br>${d.toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })} · ${esc(TC_LABEL[g.tc] || g.tc)}</div>
+   <div class="acts"><button type="button" data-rv="${esc(g.url)}" data-ply="${b.ply}">Analizza partita</button><a href="${esc(link)}" target="_blank" rel="noopener">Vedi ↗</a><button type="button" data-pgn="${esc(g.url)}">Copia PGN</button></div>
+  </article>`;
+}
+/* ---------- Grafici di analisi ---------- */
+const per100 = (b, g) => g ? (b / g * 100).toLocaleString('it-IT', { maximumFractionDigits: 1 }) : '0';
+function hbars(rows) {
+  const max = Math.max(1e-9, ...rows.map(r => r.v));
+  return rows.map(r => `<div class="hb"><span>${esc(r.label)}</span><span class="track"><i style="width:${(r.v / max * 100).toFixed(1)}%"></i></span><span>${esc(r.text)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span></div>`).join('');
+}
+function rateRows(keys, keyOf, labelOf, list, games) {
+  return keys.map(k => {
+    const b = list.filter(x => keyOf(x.g) === k).length, g = games.filter(x => keyOf(x) === k).length;
+    return { label: labelOf(k), v: g ? b / g : 0, text: `${per100(b, g)} / 100`, sub: `${b} su ${g} partite` };
+  }).filter(r => r.sub !== '0 su 0 partite');
+}
+function charts(list, games) {
+  if (!games.length) return '';
+  // linea del tempo mese per mese, dalla prima all'ultima partita analizzata
+  const mk = ts => { const d = new Date(ts); return d.getFullYear() * 12 + d.getMonth(); };
+  const gm = new Map(), bm = new Map();
+  for (const g of games) gm.set(mk(g.ts), (gm.get(mk(g.ts)) || 0) + 1);
+  for (const b of list) bm.set(mk(b.g.ts), (bm.get(mk(b.g.ts)) || 0) + 1);
+  const lo = Math.min(...gm.keys()), hi = Math.max(...gm.keys());
+  const months = []; for (let k = lo; k <= hi; k++) months.push(k);
+  const tmax = Math.max(1, ...bm.values());
+  const best = [...bm].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0];
+  const mName = k => `${MONTHS[k % 12]} ${Math.floor(k / 12)}`;
+  const step = months.length > 36 ? 12 : months.length > 12 ? 3 : 1;
+  const tl = `<div class="tl" role="img" aria-label="Brilliant per mese">${months.map(k => {
+      const b = bm.get(k) || 0, g = gm.get(k) || 0;
+      return b ? `<i style="height:${(b / tmax * 100).toFixed(1)}%" title="${mName(k)}: ${b} brilliant su ${g} partite"></i>` : `<i class="z" title="${mName(k)}: 0 brilliant su ${g} partite"></i>`;
+    }).join('')}</div><div class="tlx">${months.map((k, i) => `<span>${(k % 12) % step === 0 || i === 0 ? (step === 12 || k % 12 === 0 || i === 0 ? Math.floor(k / 12) : MONTHS[k % 12].slice(0, 3)) : ''}</span>`).join('')}</div>`;
+  const yearsK = [...new Set(games.map(g => new Date(g.ts).getFullYear()))].sort((a, b) => b - a);
+  const piece = s => ({ K: 'Re', Q: 'Donna', R: 'Torre', B: 'Alfiere', N: 'Cavallo', O: 'Re' })[s[0]] || 'Pedone';
+  const countBy = (arr, f, keys) => keys.map(k => ({ label: k, v: arr.filter(x => f(x) === k).length })).map(r => ({ ...r, text: String(r.v) }));
+  const phase = b => { const n = Math.ceil(b.ply / 2); return n <= 15 ? 'Apertura' : n <= 35 ? 'Mediogioco' : 'Finale'; };
+  const brGames = [...new Map(list.map(b => [b.g.url, b.g])).values()];
+  return `<section class="charts"><h2>Grafici di analisi</h2><p>Calcolati sulle ${games.length} partite analizzate ${esc(shown.label)}, con le cadenze scelte.</p><div class="cg">
+   <div class="cc wide"><h3>Brilliant mese per mese</h3>${tl}<p class="note">${best ? `Mese migliore: ${mName(best[0])} con ${best[1]} brilliant.` : 'Nessuna brilliant per ora.'} Passa sopra una colonna per vedere quante partite hai giocato quel mese.</p></div>
+   <div class="cc"><h3>Frequenza per anno</h3>${hbars(rateRows(yearsK, g => new Date(g.ts).getFullYear(), String, list, games))}<p class="note">Brilliant ogni 100 partite.</p></div>
+   <div class="cc"><h3>Frequenza per cadenza</h3>${hbars(rateRows(['bullet', 'blitz', 'rapid', 'slow', 'daily'], g => g.tc, k => TC_LABEL[k], list, games))}<p class="note">Brilliant ogni 100 partite.</p></div>
+   <div class="cc"><h3>Pezzo protagonista</h3>${hbars(countBy(list, b => piece(b.san), ['Donna', 'Torre', 'Alfiere', 'Cavallo', 'Pedone', 'Re']).filter(r => r.v))}<p class="note">Il pezzo che ha giocato la mossa brillante.</p></div>
+   <div class="cc"><h3>Fase della partita</h3>${hbars(countBy(list, phase, ['Apertura', 'Mediogioco', 'Finale']))}<p class="note">Apertura: mosse 1–15 · mediogioco: 16–35 · finale: dalla 36.</p></div>
+   <div class="cc"><h3>Colore</h3>${hbars(rateRows(['w', 'b'], g => g.color, k => k === 'w' ? 'Bianchi' : 'Neri', list, games))}<p class="note">Brilliant ogni 100 partite con ciascun colore.</p></div>
+   <div class="cc"><h3>Esito delle partite con brilliant</h3>${hbars(countBy(brGames, g => ({ w: 'Vinte', d: 'Patte', l: 'Perse' })[g.res], ['Vinte', 'Patte', 'Perse']))}<p class="note">Su ${brGames.length} ${brGames.length === 1 ? 'partita' : 'partite'} con almeno una brilliant.</p></div>
+  </div></section>`;
+}
+let renderT = 0;
+function render(user, plat) {
+  clearTimeout(renderT);
+  renderT = setTimeout(() => {
+    const list = shown.list.slice().sort((a, b) => b.g.ts - a.g.ts || b.ply - a.ply);
+    const out = $('out');
+    if (!list.length) {
+      if (!run && !shown.games.length) { out.innerHTML = `<div class="empty"><h2>Nessuna partita analizzata</h2>Premi "Trova le brilliant" per analizzare le partite di ${esc(user)} ${esc(shown.label)}. Ogni partita viene salvata nell'archivio appena è pronta.</div>`; return; }
+      out.innerHTML = `<div class="empty"><h2>${run ? 'Ancora nessuna brilliant' : 'Nessuna brilliant trovata'}</h2>${run ? 'Le brilliant compaiono qui man mano che le partite vengono analizzate, dalla più recente alla più vecchia.' : `Brilliant Chess non ha giudicato brilliant nessuna delle mosse di ${esc(user)} nelle ${shown.games.length} partite analizzate ${esc(shown.label)}. Prova ad ampliare periodo o cadenze.`}</div>`;
+      return;
+    }
+    const years = new Map();
+    for (const b of list) {
+      const d = new Date(b.g.ts), y = d.getFullYear(), m = d.getMonth();
+      if (!years.has(y)) years.set(y, new Map());
+      const ms = years.get(y); if (!ms.has(m)) ms.set(m, []); ms.get(m).push(b);
+    }
+    const counts = [...years].map(([y, ms]) => [y, [...ms.values()].reduce((s, a) => s + a.length, 0)]);
+    const max = Math.max(...counts.map(c => c[1]));
+    const games = new Set(list.map(b => b.g.url)).size, nAll = shown.games.length;
+    let h = `<section class="sum"><div class="big num">${list.length}<small>mosse brilliant di <strong>${esc(user)}</strong> ${esc(shown.label)}<br>in ${games} ${games === 1 ? 'partita' : 'partite'} su ${nAll} analizzate</small></div>
+      <div class="yrs">${counts.map(([y, c]) => `<a class="yr" href="#y${y}"><span>${y}</span><span class="track"><i style="width:${(c / max * 100).toFixed(1)}%"></i></span><span>${c}</span></a>`).join('')}</div></section>`;
+    h += charts(list, shown.games);
+    for (const [y, ms] of years) {
+      const c = counts.find(x => x[0] === y)[1];
+      h += `<section class="year" id="y${y}"><h2>${y} <small>${c} brilliant</small></h2>`;
+      for (const [m, arr] of ms) h += `<div class="month"><h3>${MONTHS[m]} <small>· ${arr.length}</small></h3><div class="grid">${arr.map(b => card(b, plat)).join('')}</div></div>`;
+      h += '</section>';
+    }
+    out.innerHTML = h;
+  }, 250);
+}
+/* ---------- Analisi gratuita della partita (tutte le mosse, regole di Brilliant Chess) ---------- */
+const RT = {
+  brilliant: ['Brillante', '!!', '#1baca6'], great: ['Ottima', '!', '#5b8bb0'], best: ['Migliore', '★', '#6f9e3c'],
+  excellent: ['Eccellente', '✓', '#81b64c'], good: ['Buona', '✓', '#8a9f82'], book: ['Teoria', '≡', '#a88865'],
+  inaccuracy: ['Imprecisione', '?!', '#d9a72e'], mistake: ['Errore', '?', '#e6812c'], miss: ['Occasione persa', '×', '#e5604f'],
+  blunder: ['Grave errore', '??', '#ca3431'], forced: ['Forzata', '→', '#8a9f82'],
+};
+let openingsP = null;
+const getOpenings = () => openingsP ??= fetch(OPENINGS).then(r => r.json()).catch(e => { openingsP = null; throw e; });
+async function cacheGet(key) {
+  try { const d = await db(); return await new Promise((res, rej) => { const q = d.transaction('games').objectStore('games').get(key); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); } catch { return null; }
+}
+// valutazione dal punto di vista del Bianco; stm = chi deve muovere nella posizione valutata
+function whiteEval(e, stm) {
+  const s = stm === 'w' ? 1 : -1;
+  if (!e || !e.length) return { v: 0, t: '–' };
+  if (e[0] === 'mate') {
+    if (e[1] === undefined) return { v: -s * 10, t: 'matto' };
+    const n = Number(e[1]); return { v: s * Math.sign(n) * 10, t: `${s * n > 0 ? '+' : '−'}M${Math.abs(n)}` };
+  }
+  const v = Number(e[1]) / 100 * s;
+  return { v: Math.max(-10, Math.min(10, v)), t: `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)}` };
+}
+let rv = null;
+async function openReview(url, ply) {
+  const item = shown.list.find(x => x.g.url === url && x.ply === ply) || shown.list.find(x => x.g.url === url);
+  if (!item?.g.pgn || !Chess) return;
+  const f = readForm();
+  const c = new Chess(); c.loadPgn(item.g.pgn.replace(/^%.*/gm, ''));
+  const H = c.history({ verbose: true }), hd = c.header();
+  rv?.ctrl.abort();
+  rv = { H, item, ply, flip: item.g.color === 'b', moves: [], e0: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
+  $('rvT').textContent = `${rv.white} – ${rv.black} · ${new Date(item.g.ts).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
+  $('rv').showModal(); drawReview();
+  const rec = await cacheGet(item.k);
+  if (rec?.rev && rec.rev.eng === f.engKey && rec.rev.depth === f.depth && rec.rev.moves.length === H.length) {
+    rv.moves = rec.rev.moves; rv.e0 = rec.rev.e0; $('rvProg').textContent = `Analisi salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); return;
+  }
+  const me = rv, signal = me.ctrl.signal;
+  let w;
+  try {
+    $('rvProg').textContent = `Preparo ${f.eng.name}…`;
+    const [files, openings] = await Promise.all([loadEngineParts(f.eng), getOpenings()]);
+    w = await createEngine(f.eng, files);
+    if (signal.aborted) return;
+    w.postMessage('stop'); w.postMessage('ucinewgame'); await waitTillReady(w, signal);
+    const ch = new Chess();
+    const r0 = await analyzeFen(w, H[0].before, f.depth, signal);
+    let prev = [r0.staticEval], prevSac = false, prevBest = uciToSan(r0.uci, H[0].before);
+    me.e0 = r0.staticEval;
+    for (const m of H) {
+      ch.load(m.after);
+      let sac, se, forced, uci;
+      if (ch.isCheckmate()) { sac = false; se = ['mate']; forced = false; }
+      else { sac = m.promotion ? false : isSacrifice(m); const r = await analyzeFen(w, m.after, f.depth, signal); se = r.staticEval; uci = r.uci; forced = isForced(m); }
+      const r = forced ? 'forced' : rateFull(se, prev, prevBest, m.san, m.after, m.color, sac, prevSac, openings);
+      me.moves.push({ r, e: se, b: prevBest });
+      prevBest = ch.isGameOver() ? '' : uciToSan(uci, m.after);
+      prev = [se, ...prev]; prevSac = sac;
+      if (rv === me) { $('rvProg').textContent = `Analisi con ${f.eng.name}, profondità ${f.depth}: mossa ${me.moves.length} di ${H.length}…`; drawReview(); }
+    }
+    if (rec) await cachePut({ ...rec, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves } });
+    if (rv === me) $('rvProg').textContent = `Analisi completata e salvata (${f.eng.name}, profondità ${f.depth}).`;
+  } catch (err) {
+    if (rv === me && !signal.aborted) $('rvProg').textContent = 'Analisi interrotta: ' + (err.message === 'engine' ? 'il motore non si è caricato.' : err.message);
+  } finally { w?.terminate(); }
+}
+function drawReview() {
+  if (!rv) return;
+  const { H, moves, ply } = rv;
+  const m = ply > 0 ? H[ply - 1] : null, a = ply > 0 ? moves[ply - 1] : null;
+  const fen = m ? m.after : H[0].before;
+  $('rvBoard').innerHTML = boardHTML(fen, m?.from, m?.to, rv.flip, a ? { t: RT[a.r][1], c: RT[a.r][2] } : null);
+  if (!m) $('rvNow').textContent = 'Posizione iniziale.';
+  else {
+    const n = Math.ceil(ply / 2), num = ply % 2 ? `${n}.` : `${n}…`;
+    const ev = a ? whiteEval(a.e, m.color === 'w' ? 'b' : 'w') : null;
+    $('rvNow').innerHTML = `<b>${esc(num)} ${esc(m.san)}</b> ${a ? `<span class="rb" style="background:${RT[a.r][2]}">${RT[a.r][1]}</span>${RT[a.r][0]} · valutazione ${esc(ev.t)}${a.b && a.b !== m.san && !['best', 'book', 'forced', 'brilliant'].includes(a.r) ? ` · la migliore era <b>${esc(a.b)}</b>` : ''}` : '· in analisi…'}`;
+  }
+  // grafico della valutazione
+  const pts = [whiteEval(rv.e0, 'w').v, ...moves.map((x, i) => whiteEval(x.e, H[i].color === 'w' ? 'b' : 'w').v)];
+  const N = Math.max(1, H.length), X = i => (i / N * 100).toFixed(2), Y = v => (20 - v * 1.9).toFixed(2);
+  $('rvGraph').innerHTML = `<path d="M0 40 ${pts.map((v, i) => `L${X(i)} ${Y(v)}`).join(' ')} L${X(pts.length - 1)} 40 Z" fill="#f2f2ee"/>
+    <line x1="0" y1="20" x2="100" y2="20" stroke="#8a9" stroke-width=".3"/>
+    ${moves.map((x, i) => ['brilliant', 'great', 'mistake', 'miss', 'blunder'].includes(x.r) ? `<circle cx="${X(i + 1)}" cy="${Y(pts[i + 1])}" r="1.1" fill="${RT[x.r][2]}" vector-effect="non-scaling-stroke"/>` : '').join('')}
+    <line x1="${X(ply)}" y1="0" x2="${X(ply)}" y2="40" stroke="${RT.brilliant[2]}" stroke-width=".6"/>`;
+  // riepilogo per giocatore
+  const cnt = col => k => moves.filter((x, i) => x.r === k && H[i].color === col).length;
+  const keys = Object.keys(RT).filter(k => moves.some(x => x.r === k));
+  $('rvSum').innerHTML = `<tr><th></th><th>${esc(rv.white)}</th><th>${esc(rv.black)}</th></tr>` +
+    keys.map(k => `<tr><td><span class="rb" style="background:${RT[k][2]}">${RT[k][1]}</span>${RT[k][0]}</td><td>${cnt('w')(k)}</td><td>${cnt('b')(k)}</td></tr>`).join('');
+  // lista mosse
+  let h = '';
+  for (let i = 0; i < H.length; i += 2) {
+    h += `<span>${i / 2 + 1}.</span>`;
+    for (const j of [i, i + 1]) {
+      if (j >= H.length) { h += '<i></i>'; continue; }
+      const x = moves[j];
+      h += `<button type="button" data-p="${j + 1}" class="${ply === j + 1 ? 'cur' : ''}">${x ? `<span class="rb" style="background:${RT[x.r][2]}">${RT[x.r][1]}</span>` : ''}${esc(H[j].san)}</button>`;
+    }
+  }
+  $('rvMoves').innerHTML = h;
+  const box = $('rvMoves'), cur = box.querySelector('.cur');
+  if (cur && (cur.offsetTop < box.scrollTop || cur.offsetTop + cur.offsetHeight > box.scrollTop + box.clientHeight)) box.scrollTop = cur.offsetTop - box.clientHeight / 2;
+}
+function goPly(p) { if (!rv) return; rv.ply = Math.max(0, Math.min(rv.H.length, p)); drawReview(); }
+$('rvMoves').addEventListener('click', e => { const b = e.target.closest('button[data-p]'); if (b) goPly(+b.dataset.p); });
+document.querySelector('.rvnav').addEventListener('click', e => {
+  const n = e.target.closest('button')?.dataset.n; if (!n || !rv) return;
+  goPly({ first: 0, prev: rv.ply - 1, next: rv.ply + 1, last: rv.H.length }[n]);
+});
+$('rvGraph').addEventListener('click', e => { if (!rv) return; const r = $('rvGraph').getBoundingClientRect(); goPly(Math.round((e.clientX - r.left) / r.width * rv.H.length)); });
+$('rv').addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft') { goPly(rv.ply - 1); e.preventDefault(); }
+  if (e.key === 'ArrowRight') { goPly(rv.ply + 1); e.preventDefault(); }
+});
+$('rvX').addEventListener('click', () => $('rv').close());
+$('rv').addEventListener('close', () => { rv?.ctrl.abort(); rv = null; });
+
+$('out').addEventListener('click', async e => {
+  const rb = e.target.closest('button[data-rv]');
+  if (rb) { openReview(rb.dataset.rv, +rb.dataset.ply); return; }
+  const btn = e.target.closest('button[data-pgn]'); if (!btn) return;
+  const b = shown.list.find(x => x.g.url === btn.dataset.pgn);
+  try { await navigator.clipboard.writeText(b.g.pgn); btn.textContent = 'Copiato ✓'; }
+  catch { btn.textContent = 'Copia non riuscita'; }
+  setTimeout(() => btn.textContent = 'Copia PGN', 1800);
+});
+
+/* ---------- Avvio pagina ---------- */
+const hc = navigator.hardwareConcurrency || 2, defPar = Math.min(4, Math.max(1, hc - 1));
+$('par').innerHTML = [1, 2, 3, 4, 6, 8].filter(n => n <= Math.max(hc, 1)).map(n => `<option value="${n}"${n === defPar ? ' selected' : ''}>${n}${n === defPar ? ' (consigliato)' : ''}</option>`).join('') || '<option value="1">1</option>';
+try {
+  const s = JSON.parse(localStorage.getItem('bf') || 'null');
+  if (s) {
+    $('user').value = s.user || '';
+    document.querySelector(`[name=plat][value=${s.plat === 'lichess' ? 'lichess' : 'chesscom'}]`).checked = true;
+    if ([15, 18, 21].includes(s.depth)) $('depth').value = s.depth;
+    const pr = document.querySelector(`[name=per][value="${['1', '3', '12'].includes(s.per) ? s.per : 'all'}"]`); if (pr) pr.checked = true;
+    if (s.smart === false) $('smart').checked = false;
+    if (ENGINES[s.eng2]) $('eng').value = s.eng2;
+  }
+} catch {}
+$('f').addEventListener('submit', start);
+for (const el of document.querySelectorAll('#f input, #depth, #eng, #tc input, #from, #to')) el.addEventListener(el.type === 'text' ? 'input' : 'change', showArchive);
+showArchive();
+$('stop').addEventListener('click', stop);

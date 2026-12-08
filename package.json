@@ -1,0 +1,16 @@
+{
+  "name": "mosse-brillanti",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Trova le mosse brilliant di un giocatore di Chess.com o Lichess con Stockfish e i criteri di Brilliant Chess.",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "astro": "^7.4.14",
+    "chess.js": "1.0.0"
+  }
+}
