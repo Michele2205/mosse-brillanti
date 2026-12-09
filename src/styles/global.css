@@ -179,6 +179,9 @@ dialog#rv[open]{display:flex;flex-direction:column}
 .rvnow .rvline{margin:0 0 6px}
 .rvnow .rvline button{display:inline-flex;align-items:center}
 @media(prefers-reduced-motion:reduce){.depthbar i{transition:none}}
+.rvdepth{display:flex;align-items:center;gap:10px;font-size:14px;font-weight:600}
+.rvdepth select{min-height:36px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font:inherit;padding:0 8px}
+.rvdnote{margin:0;font-size:13px}
 #rvProg{font-size:14px;color:var(--mute);margin-bottom:8px}
 #rvGraph{display:block;width:100%;height:110px;border-radius:8px;cursor:pointer;background:#3a4a48}
 .rvsum{width:100%;border-collapse:collapse;font-size:14px;margin:14px 0}

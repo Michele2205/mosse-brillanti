@@ -122,6 +122,15 @@ import '../styles/global.css';
    <p class="rvnow" id="rvNow"></p>
   </div>
   <div class="rvr">
+   <label class="rvdepth">Profondità dell'analisi
+    <select id="rvDepth">
+     <option value="12">12 · molto veloce</option>
+     <option value="15">15 · Quick</option>
+     <option value="18">18 · Basic</option>
+     <option value="21">21 · Deep (lenta)</option>
+    </select>
+   </label>
+   <p class="hint rvdnote" id="rvDNote" hidden></p>
    <div id="rvProg"></div>
    <svg id="rvGraph" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Valutazione lungo la partita"></svg>
    <section class="rvwhy" id="rvWhy" hidden aria-live="polite"></section>

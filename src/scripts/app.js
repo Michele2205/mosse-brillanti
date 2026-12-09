@@ -900,19 +900,43 @@ function whiteEval(e, stm) {
   return { v: Math.max(-10, Math.min(10, v)), t: `${v > 0 ? '+' : v < 0 ? '−' : ''}${Math.abs(v).toFixed(1)}` };
 }
 let rv = null;
-async function openReview(url, ply) {
+// analisi salvata per motore e profondità: ogni profondità ha la sua, cambiarla non cancella le altre
+const revKey = f => `${f.engKey}|${f.depth}`;
+const getRev = (rec, f) => rec?.revs?.[revKey(f)] || (rec?.rev && rec.rev.eng === f.engKey && rec.rev.depth === f.depth ? rec.rev : null);
+const withRev = (rec, f, rev) => {
+  const revs = { ...(rec.revs || {}) };
+  if (rec.rev) revs[revKey({ engKey: rec.rev.eng, depth: rec.rev.depth })] ??= rec.rev; // analisi salvate prima di questa versione
+  revs[revKey(f)] = rev;
+  return { ...rec, rev, revs };
+};
+// scelta della profondità ogni volta che si apre un'analisi
+function syncDepthSel() {
+  const sel = $('rvDepth'), d = String(rv.f.depth);
+  if (![...sel.options].some(o => o.value === d)) sel.add(new Option(`profondità ${d}`, d));
+  sel.value = d;
+  const n = $('rvDNote'), diff = rv.f.depth !== rv.scanDepth;
+  n.hidden = !diff;
+  n.textContent = diff ? `La ricerca delle brilliant è stata fatta a profondità ${rv.scanDepth}: a una profondità diversa alcuni giudizi, anche quello della brilliant, possono cambiare.` : '';
+}
+$('rvDepth').addEventListener('change', () => {
+  if (!rv) return;
+  openReview(rv.item.g.url, rv.ply, +$('rvDepth').value);
+});
+async function openReview(url, ply, depthOv) {
   const item = shown.list.find(x => x.g.url === url && x.ply === ply) || shown.list.find(x => x.g.url === url);
   if (!item?.g.pgn || !Chess) return;
-  const f = readForm();
+  const f = readForm(), scanDepth = f.depth;
+  if (depthOv) f.depth = depthOv;
   const c = new Chess(); c.loadPgn(item.g.pgn.replace(/^%.*/gm, ''));
   const H = c.history({ verbose: true }), hd = c.header();
   rv?.ctrl.abort(); endLive(rv);
-  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, pv: [], lineReq: {}, alt: null, v: null, pick: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
+  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, pv: [], lineReq: {}, alt: null, v: null, pick: null, scanDepth, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
   $('rvT').textContent = `${rv.white} – ${rv.black} · ${new Date(item.g.ts).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
-  $('rv').showModal(); drawReview();
+  syncDepthSel(); if (!$('rv').open) $('rv').showModal(); drawReview();
   const rec = await cacheGet(item.k);
-  if (rec?.rev && rec.rev.eng === f.engKey && rec.rev.depth === f.depth && rec.rev.moves.length === H.length) {
-    rv.moves = rec.rev.moves; rv.e0 = rec.rev.e0; rv.pv = rec.rev.pvs || []; $('rvProg').textContent = `Analisi salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); return;
+  const sv = getRev(rec, f);
+  if (sv && sv.moves.length === H.length) {
+    rv.moves = sv.moves; rv.e0 = sv.e0; rv.pv = sv.pvs || []; $('rvProg').textContent = `Analisi salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); return;
   }
   const me = rv, signal = me.ctrl.signal;
   /* Analisi in parallelo. Le posizioni sono 0..L (0 = iniziale, p = dopo la mossa p).
@@ -982,7 +1006,7 @@ async function openReview(url, ply) {
       if (bad) { failed = bad.reason?.message !== 'canceled'; throw bad.reason; }
     }
     rate();
-    if (rec && me.moves.length === L) { const cur = await cacheGet(item.k) || rec; await cachePut({ ...cur, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves, pvs: me.pv } }); }
+    if (rec && me.moves.length === L) { const cur = await cacheGet(item.k) || rec; await cachePut(withRev(cur, f, { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves, pvs: me.pv })); }
     if (rv === me) { $('rvProg').textContent = `Analisi completata e salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); }
   } catch (err) {
     if (rv === me && !signal.aborted) $('rvProg').textContent = 'Analisi interrotta: ' + (err.message === 'engine' ? 'il motore non si è caricato.' : err.message);
@@ -1187,10 +1211,11 @@ async function loadLines(i) {
       for (const p of todo) me.pv[p] = (await analyzeFen(w, fenAt(p), f.depth, sig)).pv || [];
     }
     const cur = await cacheGet(me.item.k);
-    if (cur?.rev && cur.rev.eng === f.engKey && cur.rev.depth === f.depth) {
-      const pvs = cur.rev.pvs || [];
+    const cr = getRev(cur, f);
+    if (cr) {
+      const pvs = cr.pvs || [];
       for (const p of need) pvs[p] = me.pv[p];
-      await cachePut({ ...cur, rev: { ...cur.rev, pvs } });
+      await cachePut(withRev(cur, f, { ...cr, pvs }));
     }
   } catch (err) {
     if (err.message === 'canceled') delete me.lineReq[i];
