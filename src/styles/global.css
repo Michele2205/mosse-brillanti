@@ -82,10 +82,36 @@ header .hint{color:#8fb0ab}
 .hb .track i{display:block;height:100%;background:var(--acc)}
 .hb span:last-child{text-align:right;font-variant-numeric:tabular-nums;font-weight:600;white-space:nowrap}
 .hb small{display:block;font-weight:400;color:var(--mute);font-size:12px}
-.year{margin-top:40px;scroll-margin-top:16px}
-.year>h2{font-size:clamp(28px,4vw,40px);margin:0;display:flex;gap:14px;align-items:baseline;border-bottom:3px solid var(--ink);padding-bottom:6px}
-.year>h2 small,.month h3 small{font:600 15px Inter,sans-serif;color:var(--mute)}
-.month h3{font-size:20px;margin:26px 0 12px}
+/* dati cliccabili: filtrano le brilliant */
+button.hb,button.yr{width:100%;background:none;border:0;border-radius:6px;padding:3px 6px;margin:0 -6px 5px;box-sizing:content-box;font:inherit;color:inherit;text-align:left;cursor:pointer}
+button.yr{margin-bottom:0}
+button.hb:hover,button.yr:hover{background:rgba(127,127,127,.12)}
+button.hb.on,button.yr.on{background:rgba(27,172,166,.16);outline:2px solid var(--acc)}
+button.hb:focus-visible,button.yr:focus-visible,.tl button:focus-visible,.chip:focus-visible,summary:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.tl button{flex:1;max-width:44px;height:100%;display:flex;align-items:flex-end;background:none;border:0;padding:0;cursor:pointer;border-radius:2px}
+.tl button i{display:block;width:100%;background:var(--acc);border-radius:2px 2px 0 0}
+.tl button i.z{background:var(--line);height:3px}
+.tl button:hover{background:rgba(127,127,127,.12)}
+.tl button.on{background:rgba(27,172,166,.2);outline:2px solid var(--acc)}
+.tl.has-on button:not(.on) i{opacity:.45}
+.fbar{margin-top:40px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 16px;scroll-margin-top:12px;border-bottom:1px solid var(--line);padding-bottom:14px}
+.fbar h2{font-size:clamp(22px,3vw,28px);margin:0}
+.chips{display:flex;flex-wrap:wrap;gap:8px;flex:1;align-items:center}
+.chips .hint{color:var(--mute);font-size:14px}
+.chip{border:1px solid var(--acc);background:rgba(27,172,166,.12);color:inherit;border-radius:999px;padding:5px 12px;font:inherit;font-size:14px;cursor:pointer}
+.chip.clr{background:none;border-color:var(--line)}
+.fold{display:flex;gap:8px}
+.fold button{background:none;border:1px solid var(--line);color:inherit;border-radius:8px;padding:5px 10px;font:inherit;font-size:13px;cursor:pointer}
+details>summary{list-style:none;cursor:pointer}
+details>summary::-webkit-details-marker{display:none}
+details>summary>h2::before,details>summary>h3::before{content:"▸";display:inline-block;width:1em;font-size:.7em;color:var(--mute);transition:transform .15s;transform-origin:35% 55%}
+details[open]>summary>h2::before,details[open]>summary>h3::before{transform:rotate(90deg)}
+.year{margin-top:32px;scroll-margin-top:16px}
+.year>summary>h2{font-size:clamp(28px,4vw,40px);margin:0;display:flex;gap:14px;align-items:baseline;border-bottom:3px solid var(--ink);padding-bottom:6px}
+.year>summary>h2 small,.month h3 small{font:600 15px Inter,sans-serif;color:var(--mute)}
+.month h3{font-size:20px;margin:22px 0 12px}
+.month:not([open]) h3{margin-bottom:0}
+@media (prefers-reduced-motion:reduce){details>summary>h2::before,details>summary>h3::before{transition:none}}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:18px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;display:grid;gap:10px;align-content:start}
 /* 8x8 caselle sempre quadrate e uguali: righe e colonne fisse, i pezzi scalano con la larghezza della scacchiera */
@@ -105,7 +131,8 @@ header .hint{color:#8fb0ab}
 .meta{font-size:14px;color:var(--mute);line-height:1.45}
 .meta strong{color:var(--ink);font-weight:600}
 .acts{display:flex;gap:8px;flex-wrap:wrap}
-.acts a,.acts button{flex:1;min-height:40px;display:grid;place-items:center;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:14px;font-weight:600;text-decoration:none;cursor:pointer;white-space:nowrap;padding:0 10px}
+.card .acts button[data-rv]{flex-basis:100%}
+.acts a,.acts button{flex:1;min-width:0;min-height:40px;display:grid;place-items:center;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);font-size:14px;font-weight:600;text-decoration:none;cursor:pointer;white-space:nowrap;padding:0 10px}
 .acts a:hover,.acts button:hover{border-color:var(--acc)}
 .empty{padding:40px 0;color:var(--mute);max-width:60ch}
 .empty h2{color:var(--ink);font-size:26px;margin:0 0 8px}
@@ -116,9 +143,11 @@ dialog#rv::backdrop{background:rgba(4,14,13,.7)}
 .rvh{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 18px;background:var(--deep);color:#eaf4f2}
 .rvh h2{font-size:clamp(17px,2.2vw,22px);margin:0}
 .rvh button{min-width:44px;min-height:44px;border:0;border-radius:8px;background:var(--deep2);color:#fff;font-size:22px;cursor:pointer}
-.rvb{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;padding:18px;overflow:auto;max-height:calc(94vh - 68px)}
+dialog#rv[open]{display:flex;flex-direction:column}
+.rvh{flex:none}
+.rvb{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:22px;padding:18px;overflow:auto;flex:1 1 auto;min-height:0;align-items:start}
 .rvl{min-width:0}
-.rvl #rvBoard{width:min(100%,calc(94vh - 190px));margin:0 auto}
+.rvl #rvBoard{width:min(100%,calc(94vh - 240px));margin:0 auto}
 .rvl .board .bb{font-size:12px;padding:4px 5px}
 .rvnav{display:flex;gap:8px;margin-top:10px}
 .rvnav button{flex:1;min-height:44px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);font-size:18px;cursor:pointer}
@@ -127,7 +156,15 @@ dialog#rv::backdrop{background:rgba(4,14,13,.7)}
 .rvwhy{margin-top:12px;padding:14px 16px;border-radius:10px;background:var(--card);border:1px solid var(--line);border-left:4px solid var(--acc);font-size:15px;line-height:1.5}
 .rvwhy h3{margin:0 0 8px;font-size:17px;display:flex;align-items:center}
 .rvwhy p{margin:0 0 8px}.rvwhy p:last-child{margin-bottom:0}
-.rvwhy .hint{color:var(--mute);font-size:13px}
+.rvwhy .hint,.rvnow .hint{color:var(--mute);font-size:13px}
+.rvwhy h3 .rb{flex:none}
+.rvline{display:inline-flex;flex-wrap:wrap;gap:2px 4px;margin-top:4px}
+.rvline button{border:0;border-radius:5px;background:transparent;color:var(--ink);font:600 14px Inter,sans-serif;padding:3px 5px;cursor:pointer}
+.rvline button:hover{background:var(--line)}
+.rvline button.cur{background:var(--acc);color:#fff}
+.vedi{border:1px solid var(--acc);background:transparent;color:var(--ink);border-radius:999px;padding:2px 12px;font:600 13px Inter,sans-serif;cursor:pointer;margin-left:4px}
+.vedi:hover{background:var(--acc);color:#fff}
+#rvBoard.alt .board{outline:3px dashed var(--acc);outline-offset:3px}
 #rvProg{font-size:14px;color:var(--mute);margin-bottom:8px}
 #rvGraph{display:block;width:100%;height:110px;border-radius:8px;cursor:pointer;background:#3a4a48}
 .rvsum{width:100%;border-collapse:collapse;font-size:14px;margin:14px 0}
@@ -139,6 +176,16 @@ dialog#rv::backdrop{background:rgba(4,14,13,.7)}
 .rvmoves button{display:flex;align-items:center;justify-content:flex-start;min-height:34px;border:0;border-radius:6px;background:transparent;color:var(--ink);font:600 15px Inter,sans-serif;cursor:pointer;text-align:left;padding:0 6px}
 .rvmoves button.cur{background:var(--line)}
 @media(max-width:760px){.rvb{grid-template-columns:minmax(0,1fr)}}
+/* schermi larghi: finestra a altezza fissa, le due colonne scorrono da sole (commento e mosse sempre accanto alla scacchiera) */
+@media(min-width:761px){
+ dialog#rv[open]{height:94vh}
+ .rvb{overflow:hidden;grid-template-rows:minmax(0,1fr);align-items:stretch}
+ .rvl,.rvr{overflow:auto;min-height:0}
+ .rvr{display:flex;flex-direction:column;gap:10px;padding-right:4px}
+ .rvr>*{flex:none}
+ .rvwhy{margin-top:0;max-height:46%;overflow:auto}
+ .rvmoves{flex:1 1 auto;min-height:150px;max-height:none}
+}
 @media(max-width:760px){form{grid-template-columns:minmax(0,1fr)}.btn{width:100%}.sum{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:420px){.seg label{padding:0 4px;font-size:14px}.hb{grid-template-columns:5.5em minmax(0,1fr) auto}}
 @media(prefers-reduced-motion:reduce){.bar i{transition:none}}

@@ -765,20 +765,40 @@ function card(b, plat) {
 }
 /* ---------- Grafici di analisi ---------- */
 const per100 = (b, g) => g ? (b / g * 100).toLocaleString('it-IT', { maximumFractionDigits: 1 }) : '0';
-function hbars(rows) {
+/* Filtri: ogni riga dei grafici è un pulsante che filtra le brilliant mostrate sotto.
+   Un valore per tipo; tipi diversi si combinano (es. Apertura + Blitz). */
+const mk = ts => { const d = new Date(ts); return d.getFullYear() * 12 + d.getMonth(); };
+const mName = k => `${MONTHS[k % 12]} ${Math.floor(k / 12)}`;
+const pieceOf = s => ({ K: 'Re', Q: 'Donna', R: 'Torre', B: 'Alfiere', N: 'Cavallo', O: 'Re' })[s[0]] || 'Pedone';
+const phaseOf = b => { const n = Math.ceil(b.ply / 2); return n <= 15 ? 'Apertura' : n <= 35 ? 'Mediogioco' : 'Finale'; };
+const RES_OF = { w: 'Vinte', d: 'Patte', l: 'Perse' };
+const FK = {
+  y: { t: 'Anno', f: b => new Date(b.g.ts).getFullYear() },
+  m: { t: 'Mese', f: b => mk(b.g.ts), lab: k => mName(+k) },
+  tc: { t: 'Cadenza', f: b => b.g.tc, lab: k => TC_LABEL[k] || k },
+  pc: { t: 'Pezzo', f: b => pieceOf(b.san) },
+  ph: { t: 'Fase', f: phaseOf },
+  co: { t: 'Colore', f: b => b.g.color, lab: k => k === 'w' ? 'Bianco' : 'Nero' },
+  es: { t: 'Esito', f: b => RES_OF[b.g.res] },
+};
+const sel = new Map();          // tipo -> valore (stringa)
+let selUser = '';
+const closed = new Set();       // id delle sezioni anno/mese compresse
+const isSel = (k, v) => sel.get(k) === String(v);
+const fAttr = (k, v, label, tip) => `data-fk="${k}" data-fv="${esc(String(v))}" aria-pressed="${isSel(k, v)}" title="${esc(tip || label)} · clic: mostra solo queste brilliant"`;
+function hbars(rows, fk) {
   const max = Math.max(1e-9, ...rows.map(r => r.v));
-  return rows.map(r => `<div class="hb"><span>${esc(r.label)}</span><span class="track"><i style="width:${(r.v / max * 100).toFixed(1)}%"></i></span><span>${esc(r.text)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span></div>`).join('');
+  return rows.map(r => `<button type="button" class="hb${isSel(fk, r.key) ? ' on' : ''}" ${fAttr(fk, r.key, r.label)}><span>${esc(r.label)}</span><span class="track"><i style="width:${(r.v / max * 100).toFixed(1)}%"></i></span><span>${esc(r.text)}${r.sub ? `<small>${esc(r.sub)}</small>` : ''}</span></button>`).join('');
 }
 function rateRows(keys, keyOf, labelOf, list, games) {
   return keys.map(k => {
     const b = list.filter(x => keyOf(x.g) === k).length, g = games.filter(x => keyOf(x) === k).length;
-    return { label: labelOf(k), v: g ? b / g : 0, text: `${per100(b, g)} / 100`, sub: `${b} su ${g} partite` };
+    return { key: k, label: labelOf(k), v: g ? b / g : 0, text: `${per100(b, g)} / 100`, sub: `${b} su ${g} partite` };
   }).filter(r => r.sub !== '0 su 0 partite');
 }
 function charts(list, games) {
   if (!games.length) return '';
   // linea del tempo mese per mese, dalla prima all'ultima partita analizzata
-  const mk = ts => { const d = new Date(ts); return d.getFullYear() * 12 + d.getMonth(); };
   const gm = new Map(), bm = new Map();
   for (const g of games) gm.set(mk(g.ts), (gm.get(mk(g.ts)) || 0) + 1);
   for (const b of list) bm.set(mk(b.g.ts), (bm.get(mk(b.g.ts)) || 0) + 1);
@@ -786,58 +806,72 @@ function charts(list, games) {
   const months = []; for (let k = lo; k <= hi; k++) months.push(k);
   const tmax = Math.max(1, ...bm.values());
   const best = [...bm].sort((a, b) => b[1] - a[1] || b[0] - a[0])[0];
-  const mName = k => `${MONTHS[k % 12]} ${Math.floor(k / 12)}`;
   const step = months.length > 36 ? 12 : months.length > 12 ? 3 : 1;
-  const tl = `<div class="tl" role="img" aria-label="Brilliant per mese">${months.map(k => {
+  const tl = `<div class="tl${sel.has('m') ? ' has-on' : ''}" aria-label="Brilliant per mese">${months.map(k => {
       const b = bm.get(k) || 0, g = gm.get(k) || 0;
-      return b ? `<i style="height:${(b / tmax * 100).toFixed(1)}%" title="${mName(k)}: ${b} brilliant su ${g} partite"></i>` : `<i class="z" title="${mName(k)}: 0 brilliant su ${g} partite"></i>`;
+      return `<button type="button" class="${isSel('m', k) ? 'on' : ''}" ${fAttr('m', k, mName(k), `${mName(k)}: ${b} brilliant su ${g} partite`)} aria-label="${mName(k)}: ${b} brilliant su ${g} partite"><i${b ? ` style="height:${(b / tmax * 100).toFixed(1)}%"` : ' class="z"'}></i></button>`;
     }).join('')}</div><div class="tlx">${months.map((k, i) => `<span>${(k % 12) % step === 0 || i === 0 ? (step === 12 || k % 12 === 0 || i === 0 ? Math.floor(k / 12) : MONTHS[k % 12].slice(0, 3)) : ''}</span>`).join('')}</div>`;
   const yearsK = [...new Set(games.map(g => new Date(g.ts).getFullYear()))].sort((a, b) => b - a);
-  const piece = s => ({ K: 'Re', Q: 'Donna', R: 'Torre', B: 'Alfiere', N: 'Cavallo', O: 'Re' })[s[0]] || 'Pedone';
-  const countBy = (arr, f, keys) => keys.map(k => ({ label: k, v: arr.filter(x => f(x) === k).length })).map(r => ({ ...r, text: String(r.v) }));
-  const phase = b => { const n = Math.ceil(b.ply / 2); return n <= 15 ? 'Apertura' : n <= 35 ? 'Mediogioco' : 'Finale'; };
+  const countBy = (arr, f, keys) => keys.map(k => ({ key: k, label: k, v: arr.filter(x => f(x) === k).length })).map(r => ({ ...r, text: String(r.v) }));
   const brGames = [...new Map(list.map(b => [b.g.url, b.g])).values()];
-  return `<section class="charts"><h2>Grafici di analisi</h2><p>Calcolati sulle ${games.length} partite analizzate ${esc(shown.label)}, con le cadenze scelte.</p><div class="cg">
-   <div class="cc wide"><h3>Brilliant mese per mese</h3>${tl}<p class="note">${best ? `Mese migliore: ${mName(best[0])} con ${best[1]} brilliant.` : 'Nessuna brilliant per ora.'} Passa sopra una colonna per vedere quante partite hai giocato quel mese.</p></div>
-   <div class="cc"><h3>Frequenza per anno</h3>${hbars(rateRows(yearsK, g => new Date(g.ts).getFullYear(), String, list, games))}<p class="note">Brilliant ogni 100 partite.</p></div>
-   <div class="cc"><h3>Frequenza per cadenza</h3>${hbars(rateRows(['bullet', 'blitz', 'rapid', 'slow', 'daily'], g => g.tc, k => TC_LABEL[k], list, games))}<p class="note">Brilliant ogni 100 partite.</p></div>
-   <div class="cc"><h3>Pezzo protagonista</h3>${hbars(countBy(list, b => piece(b.san), ['Donna', 'Torre', 'Alfiere', 'Cavallo', 'Pedone', 'Re']).filter(r => r.v))}<p class="note">Il pezzo che ha giocato la mossa brillante.</p></div>
-   <div class="cc"><h3>Fase della partita</h3>${hbars(countBy(list, phase, ['Apertura', 'Mediogioco', 'Finale']))}<p class="note">Apertura: mosse 1–15 · mediogioco: 16–35 · finale: dalla 36.</p></div>
-   <div class="cc"><h3>Colore</h3>${hbars(rateRows(['w', 'b'], g => g.color, k => k === 'w' ? 'Bianchi' : 'Neri', list, games))}<p class="note">Brilliant ogni 100 partite con ciascun colore.</p></div>
-   <div class="cc"><h3>Esito delle partite con brilliant</h3>${hbars(countBy(brGames, g => ({ w: 'Vinte', d: 'Patte', l: 'Perse' })[g.res], ['Vinte', 'Patte', 'Perse']))}<p class="note">Su ${brGames.length} ${brGames.length === 1 ? 'partita' : 'partite'} con almeno una brilliant.</p></div>
+  return `<section class="charts"><h2>Grafici di analisi</h2><p>Calcolati sulle ${games.length} partite analizzate ${esc(shown.label)}, con le cadenze scelte. <strong>Clicca un dato</strong> per vedere solo quelle brilliant; clicca di nuovo per toglierlo.</p><div class="cg">
+   <div class="cc wide"><h3>Brilliant mese per mese</h3>${tl}<p class="note">${best ? `Mese migliore: ${mName(best[0])} con ${best[1]} brilliant.` : 'Nessuna brilliant per ora.'} Clicca una colonna per vedere le brilliant di quel mese.</p></div>
+   <div class="cc"><h3>Frequenza per anno</h3>${hbars(rateRows(yearsK, g => new Date(g.ts).getFullYear(), String, list, games), 'y')}<p class="note">Brilliant ogni 100 partite.</p></div>
+   <div class="cc"><h3>Frequenza per cadenza</h3>${hbars(rateRows(['bullet', 'blitz', 'rapid', 'slow', 'daily'], g => g.tc, k => TC_LABEL[k], list, games), 'tc')}<p class="note">Brilliant ogni 100 partite.</p></div>
+   <div class="cc"><h3>Pezzo protagonista</h3>${hbars(countBy(list, b => pieceOf(b.san), ['Donna', 'Torre', 'Alfiere', 'Cavallo', 'Pedone', 'Re']).filter(r => r.v), 'pc')}<p class="note">Il pezzo che ha giocato la mossa brillante.</p></div>
+   <div class="cc"><h3>Fase della partita</h3>${hbars(countBy(list, phaseOf, ['Apertura', 'Mediogioco', 'Finale']), 'ph')}<p class="note">Apertura: mosse 1–15 · mediogioco: 16–35 · finale: dalla 36.</p></div>
+   <div class="cc"><h3>Colore</h3>${hbars(rateRows(['w', 'b'], g => g.color, k => k === 'w' ? 'Bianchi' : 'Neri', list, games), 'co')}<p class="note">Brilliant ogni 100 partite con ciascun colore.</p></div>
+   <div class="cc"><h3>Esito delle partite con brilliant</h3>${hbars(countBy(brGames, g => RES_OF[g.res], ['Vinte', 'Patte', 'Perse']), 'es')}<p class="note">Su ${brGames.length} ${brGames.length === 1 ? 'partita' : 'partite'} con almeno una brilliant.</p></div>
   </div></section>`;
 }
-let renderT = 0;
+let renderT = 0, lastR = ['', ''];
 function render(user, plat) {
+  lastR = [user, plat];
   clearTimeout(renderT);
-  renderT = setTimeout(() => {
-    const list = shown.list.slice().sort((a, b) => b.g.ts - a.g.ts || b.ply - a.ply);
+  renderT = setTimeout(() => draw(user, plat), 250);
+}
+function draw(user, plat) {
+    const all = shown.list.slice().sort((a, b) => b.g.ts - a.g.ts || b.ply - a.ply);
     const out = $('out');
-    if (!list.length) {
+    if (selUser !== shown.user) { sel.clear(); selUser = shown.user; }
+    if (!all.length) {
       if (!run && !shown.games.length) { out.innerHTML = `<div class="empty"><h2>Nessuna partita analizzata</h2>Premi "Trova le brilliant" per analizzare le partite di ${esc(user)} ${esc(shown.label)}. Ogni partita viene salvata nell'archivio appena è pronta.</div>`; return; }
       out.innerHTML = `<div class="empty"><h2>${run ? 'Ancora nessuna brilliant' : 'Nessuna brilliant trovata'}</h2>${run ? 'Le brilliant compaiono qui man mano che le partite vengono analizzate, dalla più recente alla più vecchia.' : `Brilliant Chess non ha giudicato brilliant nessuna delle mosse di ${esc(user)} nelle ${shown.games.length} partite analizzate ${esc(shown.label)}. Prova ad ampliare periodo o cadenze.`}</div>`;
       return;
     }
-    const years = new Map();
-    for (const b of list) {
-      const d = new Date(b.g.ts), y = d.getFullYear(), m = d.getMonth();
-      if (!years.has(y)) years.set(y, new Map());
-      const ms = years.get(y); if (!ms.has(m)) ms.set(m, []); ms.get(m).push(b);
-    }
-    const counts = [...years].map(([y, ms]) => [y, [...ms.values()].reduce((s, a) => s + a.length, 0)]);
+    const byYear = arr => {
+      const years = new Map();
+      for (const b of arr) {
+        const d = new Date(b.g.ts), y = d.getFullYear(), m = d.getMonth();
+        if (!years.has(y)) years.set(y, new Map());
+        const ms = years.get(y); if (!ms.has(m)) ms.set(m, []); ms.get(m).push(b);
+      }
+      return years;
+    };
+    const counts = [...byYear(all)].map(([y, ms]) => [y, [...ms.values()].reduce((s, a) => s + a.length, 0)]);
     const max = Math.max(...counts.map(c => c[1]));
-    const games = new Set(list.map(b => b.g.url)).size, nAll = shown.games.length;
-    let h = `<section class="sum"><div class="big num">${list.length}<small>mosse brilliant di <strong>${esc(user)}</strong> ${esc(shown.label)}<br>in ${games} ${games === 1 ? 'partita' : 'partite'} su ${nAll} analizzate</small></div>
-      <div class="yrs">${counts.map(([y, c]) => `<a class="yr" href="#y${y}"><span>${y}</span><span class="track"><i style="width:${(c / max * 100).toFixed(1)}%"></i></span><span>${c}</span></a>`).join('')}</div></section>`;
-    h += charts(list, shown.games);
+    const games = new Set(all.map(b => b.g.url)).size, nAll = shown.games.length;
+    let h = `<section class="sum"><div class="big num">${all.length}<small>mosse brilliant di <strong>${esc(user)}</strong> ${esc(shown.label)}<br>in ${games} ${games === 1 ? 'partita' : 'partite'} su ${nAll} analizzate</small></div>
+      <div class="yrs">${counts.map(([y, c]) => `<button type="button" class="yr${isSel('y', y) ? ' on' : ''}" ${fAttr('y', y, String(y))}><span>${y}</span><span class="track"><i style="width:${(c / max * 100).toFixed(1)}%"></i></span><span>${c}</span></button>`).join('')}</div></section>`;
+    h += charts(all, shown.games);
+    // brilliant che rispettano tutti i filtri scelti
+    const list = all.filter(b => [...sel].every(([k, v]) => String(FK[k].f(b)) === v));
+    const years = byYear(list);
+    const chips = [...sel].map(([k, v]) => `<button type="button" class="chip" data-fk="${k}" data-fv="${esc(v)}" title="Togli questo filtro">${FK[k].t}: <b>${esc(FK[k].lab ? FK[k].lab(v) : v)}</b> ✕</button>`).join('');
+    h += `<section class="fbar" id="fbar"><h2>${sel.size ? `${list.length} ${list.length === 1 ? 'brilliant' : 'brilliant'} su ${all.length}` : 'Tutte le brilliant'}</h2>
+      <div class="chips">${chips}${sel.size ? '<button type="button" class="chip clr" data-fclear>Mostra tutte</button>' : '<span class="hint">Clicca un dato nei grafici per filtrare.</span>'}</div>
+      <div class="fold"><button type="button" data-fold="1">Comprimi tutto</button><button type="button" data-fold="0">Espandi tutto</button></div></section>`;
+    if (!list.length) h += `<div class="empty">Nessuna brilliant con questi filtri.</div>`;
     for (const [y, ms] of years) {
-      const c = counts.find(x => x[0] === y)[1];
-      h += `<section class="year" id="y${y}"><h2>${y} <small>${c} brilliant</small></h2>`;
-      for (const [m, arr] of ms) h += `<div class="month"><h3>${MONTHS[m]} <small>· ${arr.length}</small></h3><div class="grid">${arr.map(b => card(b, plat)).join('')}</div></div>`;
-      h += '</section>';
+      const c = [...ms.values()].reduce((s, a) => s + a.length, 0);
+      h += `<details class="year" id="y${y}" data-id="y${y}"${closed.has('y' + y) ? '' : ' open'}><summary><h2>${y} <small>${c} brilliant</small></h2></summary>`;
+      for (const [m, arr] of ms) {
+        const id = `m${y}-${m}`;
+        h += `<details class="month" data-id="${id}"${closed.has(id) ? '' : ' open'}><summary><h3>${MONTHS[m]} <small>· ${arr.length}</small></h3></summary><div class="grid">${arr.map(b => card(b, plat)).join('')}</div></details>`;
+      }
+      h += '</details>';
     }
     out.innerHTML = h;
-  }, 250);
 }
 /* ---------- Analisi gratuita della partita (tutte le mosse, regole di Brilliant Chess) ---------- */
 const RT = {
@@ -870,12 +904,12 @@ async function openReview(url, ply) {
   const c = new Chess(); c.loadPgn(item.g.pgn.replace(/^%.*/gm, ''));
   const H = c.history({ verbose: true }), hd = c.header();
   rv?.ctrl.abort();
-  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
+  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, pv: [], lineReq: {}, alt: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
   $('rvT').textContent = `${rv.white} – ${rv.black} · ${new Date(item.g.ts).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
   $('rv').showModal(); drawReview();
   const rec = await cacheGet(item.k);
   if (rec?.rev && rec.rev.eng === f.engKey && rec.rev.depth === f.depth && rec.rev.moves.length === H.length) {
-    rv.moves = rec.rev.moves; rv.e0 = rec.rev.e0; $('rvProg').textContent = `Analisi salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); return;
+    rv.moves = rec.rev.moves; rv.e0 = rec.rev.e0; rv.pv = rec.rev.pvs || []; $('rvProg').textContent = `Analisi salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); return;
   }
   const me = rv, signal = me.ctrl.signal;
   /* Analisi in parallelo. Le posizioni sono 0..L (0 = iniziale, p = dopo la mossa p).
@@ -909,6 +943,7 @@ async function openReview(url, ply) {
       me.moves.push({ r, e: E[i + 1].e, b: prevBest });
     }
     me.e0 = E[0]?.e ?? null;
+    E.forEach((x, p) => { if (x && me.pv[p] === undefined && (x.p || x.e?.[0] === 'mate')) me.pv[p] = x.p || []; });
   };
   try {
     $('rvProg').textContent = `Preparo ${f.eng.name}…`;
@@ -944,7 +979,7 @@ async function openReview(url, ply) {
       if (bad) { failed = bad.reason?.message !== 'canceled'; throw bad.reason; }
     }
     rate();
-    if (rec && me.moves.length === L) { const cur = await cacheGet(item.k) || rec; await cachePut({ ...cur, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves } }); }
+    if (rec && me.moves.length === L) { const cur = await cacheGet(item.k) || rec; await cachePut({ ...cur, rev: { eng: f.engKey, depth: f.depth, e0: me.e0, moves: me.moves, pvs: me.pv } }); }
     if (rv === me) { $('rvProg').textContent = `Analisi completata e salvata (${f.eng.name}, profondità ${f.depth}).`; drawReview(); }
   } catch (err) {
     if (rv === me && !signal.aborted) $('rvProg').textContent = 'Analisi interrotta: ' + (err.message === 'engine' ? 'il motore non si è caricato.' : err.message);
@@ -1000,7 +1035,7 @@ function explainBrilliant(i) {
   if (!w) out.push('<p class="hint">Calcolo la linea migliore e cosa succede se il sacrificio viene accettato…</p>');
   else if (w.err) out.push(`<p class="hint">${esc(w.err)}</p>`);
   else {
-    if (w.pv?.length) out.push(`<p><b>La linea di Stockfish dopo la mossa.</b> ${esc(lineSan(m.after, w.pv))}</p>`);
+    if (w.pv?.length && !rv.pv[i + 1]?.length) out.push(`<p><b>La linea di Stockfish dopo la mossa.</b> ${esc(lineSan(m.after, w.pv))}</p>`);
     if (w.acc) out.push(`<p><b>Se l'avversario accetta il sacrificio</b> con ${esc(lineSan(m.after, [w.acc.u]))}: ${w.acc.p?.length ? `${esc(lineSan(w.acc.fen, w.acc.p))}, e la` : 'la'} valutazione è ${esc(it(whiteEval(w.acc.e, m.color).t))}.</p>`);
   }
   return out.join('');
@@ -1040,24 +1075,149 @@ async function loadWhy(i) {
     if (rv === me) drawReview();
   }
 }
+/* ---------- Commento di ogni mossa: classificazione, mossa migliore e perché ----------
+   Le valutazioni sono quelle che hanno deciso la classificazione; le linee sono le varianti principali di Stockfish
+   (posizione prima della mossa = cosa si doveva giocare, posizione dopo = come risponde l'avversario). */
+function evalKit() {
+  const { H, moves } = rv;
+  const evAt = k => k === 0 ? rv.e0 : moves[k - 1]?.e;
+  const stmAt = k => k === 0 ? H[0].color : invertColor(H[k - 1].color);
+  const pawns = k => { const e = evAt(k); if (!e || e[0] === 'mate' || e[1] === undefined) return null; return Number(e[1]) / 100 * (stmAt(k) === 'w' ? 1 : -1); };
+  const loss = j => { if (j < 0) return null; const a = pawns(j), b = pawns(j + 1); if (a === null || b === null) return null; return H[j].color === 'w' ? a - b : b - a; };
+  // matto forzato nella posizione k: chi dà matto e in quante mosse
+  const mateAt = k => { const e = evAt(k); if (e?.[0] !== 'mate' || e[1] === undefined) return null; const n = Number(e[1]); return { n: Math.abs(n), side: n > 0 ? stmAt(k) : invertColor(stmAt(k)) }; };
+  return { evAt, stmAt, loss, mateAt };
+}
+const pedoni = d => `${fmtNum(d)} ${fmtNum(d) === '1,0' ? 'pedone' : 'pedoni'}`;
+// mosse di una linea UCI con la posizione dopo ciascuna (per mostrarle sulla scacchiera)
+function lineMoves(fen, ucis, max = 10) {
+  const out = []; if (!ucis?.length) return out;
+  const c = new Chess(fen);
+  let n = Number(fen.split(' ')[5]) || 1, side = fen.split(' ')[1];
+  for (const u of ucis.slice(0, max)) {
+    let mv; try { mv = c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); } catch { break; }
+    out.push({ label: side === 'w' ? `${n}. ${mv.san}` : out.length ? mv.san : `${n}… ${mv.san}`, fen: c.fen(), from: mv.from, to: mv.to });
+    if (side === 'b') n++;
+    side = side === 'w' ? 'b' : 'w';
+  }
+  return out;
+}
+function lineHTML(i, tag, ms) {
+  const al = rv.alt;
+  return `<span class="rvline">${ms.map((x, k) => `<button type="button" data-alt="${tag}" data-k="${k}" class="${al && al.i === i && al.tag === tag && al.k === k ? 'cur' : ''}">${esc(x.label)}</button>`).join(' ')}</span>`;
+}
+function explainMove(i) {
+  const { H, moves } = rv, m = H[i], a = moves[i], who = m.color === 'w' ? 'il Bianco' : 'il Nero';
+  const K = evalKit(), d = K.loss(i), mb = K.mateAt(i), ma = K.mateAt(i + 1);
+  const best = a.b && a.b !== m.san ? a.b : '';
+  const lost = d === null ? '' : d <= 0.05 ? 'non perde nulla' : `perde ${pedoni(d)} di valutazione`;
+  const o1 = K.loss(i - 1), oppErr = o1 !== null && o1 >= 0.8 ? `${moveNum(i - 1, H)} ${H[i - 1].san}` : '';
+  const out = [];
+  let s = '';
+  switch (a.r) {
+    case 'book': s = 'Mossa di teoria: la posizione è nel libro delle aperture.'; break;
+    case 'forced': s = "Era l'unica mossa legale."; break;
+    case 'best': s = 'È la mossa migliore secondo Stockfish.'; break;
+    case 'excellent': s = `Quasi perfetta: ${lost || 'resta vicinissima alla migliore'}${best ? ` rispetto a ${best}, la scelta di Stockfish` : ''}.`; break;
+    case 'good': s = `Buona mossa, ma non la migliore: ${lost || 'cede un po’ di vantaggio'}${best ? `. Stockfish preferiva ${best}` : ''}.`; break;
+    case 'great': s = oppErr ? `Ottima: punisce subito l'errore dell'avversario (${oppErr}, che gli era costato ${pedoni(o1)}) ed è tra le mosse migliori.` : "Ottima: è la mossa giusta in un momento critico, quando l'alternativa costava cara."; break;
+    case 'inaccuracy': s = `Imprecisione: ${lost}.${best ? ` La migliore era ${best}.` : ''}`; break;
+    case 'mistake': s = `Errore: ${lost}.${best ? ` La migliore era ${best}.` : ''}`; break;
+    case 'blunder': s = `Grave errore: ${lost || 'cambia il risultato della partita'}.${best ? ` La migliore era ${best}.` : ''}`; break;
+    case 'miss': s = `Occasione persa: ${oppErr ? `l'avversario aveva sbagliato con ${oppErr} (−${fmtNum(o1)})` : 'c\'era un modo per approfittarne'}, ma questa mossa non ne approfitta${d !== null && d > 0.05 ? ` e ${lost}` : ''}.${best ? ` Si doveva giocare ${best}.` : ''}`; break;
+  }
+  if (s) out.push(`<p>${esc(s)}</p>`);
+  if (m.san.endsWith('#')) out.push('<p><b>Scacco matto.</b></p>');
+  else {
+    const myMate = x => x && x.side === m.color;
+    if (myMate(mb) && !myMate(ma)) out.push(`<p>${esc(who[0].toUpperCase() + who.slice(1))} aveva un matto forzato in ${mb.n} e se lo lascia sfuggire.</p>`);
+    else if (myMate(ma)) out.push(`<p>Da qui c'è un matto forzato in ${ma.n}.</p>`);
+    if (ma && !myMate(ma) && !(mb && !myMate(mb))) out.push(`<p>Concede all'avversario un matto forzato in ${ma.n}.</p>`);
+  }
+  const it = t => t.replace('.', ',');
+  out.push(`<p class="hint">Valutazione: prima ${esc(it(whiteEval(K.evAt(i), K.stmAt(i)).t))}, dopo ${esc(it(whiteEval(K.evAt(i + 1), K.stmAt(i + 1)).t))} (+ = vantaggio del Bianco, − = del Nero).</p>`);
+  // linee: cosa si doveva giocare e come risponde l'avversario
+  const showBest = best && !['best', 'book', 'forced'].includes(a.r);
+  const pvB = rv.pv[i], pvA = rv.pv[i + 1];
+  if (showBest) {
+    if (pvB === undefined) out.push('<p class="hint">Calcolo la linea della mossa migliore…</p>');
+    else if (pvB.length) out.push(`<p><b>Mossa migliore: ${esc(best)}.</b> <button type="button" class="vedi" data-alt="b" data-k="0">Vedi</button><br>${lineHTML(i, 'b', lineMoves(m.before, pvB))}</p>`);
+  }
+  if (!m.san.endsWith('#')) {
+    const bad = ['inaccuracy', 'mistake', 'blunder', 'miss'].includes(a.r);
+    if (pvA === undefined) out.push('<p class="hint">Calcolo il seguito…</p>');
+    else if (pvA.length) out.push(`<p><b>${bad ? 'Perché è un errore' : 'Il seguito'}:</b> ${bad ? `dopo ${esc(m.san)} l'avversario risponde così.` : 'la risposta migliore e come prosegue.'} <button type="button" class="vedi" data-alt="a" data-k="0">Vedi${bad ? ' perché' : ''}</button><br>${lineHTML(i, 'a', lineMoves(m.after, pvA))}</p>`);
+  }
+  return out.join('');
+}
+// linee mancanti (analisi salvate prima di questa funzione): un motore, stessa profondità
+async function loadLines(i) {
+  const me = rv; if (!me || me.lineReq[i]) return;
+  me.lineReq[i] = true;
+  const { H, f } = me, L = H.length;
+  const fenAt = p => p === 0 ? H[0].before : H[p - 1].after;
+  const need = [i, i + 1].filter(p => p <= L && me.pv[p] === undefined);
+  if (!need.length) return;
+  let w = null;
+  try {
+    for (const p of need) if (new Chess(fenAt(p)).isGameOver()) me.pv[p] = [];
+    const todo = need.filter(p => me.pv[p] === undefined);
+    if (todo.length) {
+      const files = await loadEngineParts(f.eng);
+      [w] = await takeEngines(f, files, 1);
+      const sig = me.ctrl.signal;
+      w.postMessage('stop'); w.postMessage('ucinewgame'); await waitTillReady(w, sig);
+      for (const p of todo) me.pv[p] = (await analyzeFen(w, fenAt(p), f.depth, sig)).pv || [];
+    }
+    const cur = await cacheGet(me.item.k);
+    if (cur?.rev && cur.rev.eng === f.engKey && cur.rev.depth === f.depth) {
+      const pvs = cur.rev.pvs || [];
+      for (const p of need) pvs[p] = me.pv[p];
+      await cachePut({ ...cur, rev: { ...cur.rev, pvs } });
+    }
+  } catch (err) {
+    if (err.message === 'canceled') delete me.lineReq[i];
+    else for (const p of need) if (me.pv[p] === undefined) me.pv[p] = [];
+  } finally {
+    if (w) giveEngines(f.engKey, [w]);
+    if (rv === me) drawReview();
+  }
+}
 function drawReview() {
   if (!rv) return;
   const { H, moves, ply } = rv;
   const m = ply > 0 ? H[ply - 1] : null, a = ply > 0 ? moves[ply - 1] : null;
   const fen = m ? m.after : H[0].before;
-  $('rvBoard').innerHTML = boardHTML(fen, m?.from, m?.to, rv.flip, a ? { t: RT[a.r][1], c: RT[a.r][2] } : null);
+  // variante mostrata sulla scacchiera (mossa migliore o seguito), senza cambiare la mossa della partita
+  let alt = rv.alt && m && rv.alt.i === ply - 1 ? rv.alt : null, altMv = null;
+  if (alt) {
+    const ms = lineMoves(alt.tag === 'b' ? m.before : m.after, rv.pv[ply - 1 + (alt.tag === 'b' ? 0 : 1)] || []);
+    altMv = ms[Math.min(alt.k, ms.length - 1)]; if (!altMv) alt = rv.alt = null;
+  }
+  $('rvBoard').innerHTML = altMv ? boardHTML(altMv.fen, altMv.from, altMv.to, rv.flip, null)
+    : boardHTML(fen, m?.from, m?.to, rv.flip, a ? { t: RT[a.r][1], c: RT[a.r][2] } : null);
+  $('rvBoard').classList.toggle('alt', !!altMv);
   if (!m) $('rvNow').textContent = 'Posizione iniziale.';
+  else if (altMv) $('rvNow').innerHTML = `<b>Variante: ${esc(altMv.label)}</b> <span class="hint">(non giocata)</span> <button type="button" class="vedi" data-back>Torna alla partita</button>`;
   else {
     const n = Math.ceil(ply / 2), num = ply % 2 ? `${n}.` : `${n}…`;
     const ev = a ? whiteEval(a.e, m.color === 'w' ? 'b' : 'w') : null;
     $('rvNow').innerHTML = `<b>${esc(num)} ${esc(m.san)}</b> ${a ? `<span class="rb" style="background:${RT[a.r][2]}">${RT[a.r][1]}</span>${RT[a.r][0]} · valutazione ${esc(ev.t)}${a.b && a.b !== m.san && !['best', 'book', 'forced', 'brilliant'].includes(a.r) ? ` · la migliore era <b>${esc(a.b)}</b>` : ''}` : '· in analisi…'}`;
   }
-  // spiegazione quando si è su una brilliant
+  // commento della mossa selezionata (per le brilliant, la spiegazione completa del sacrificio)
   const why = $('rvWhy');
-  if (a?.r === 'brilliant') {
+  if (a) {
+    const i = ply - 1;
     why.hidden = false;
-    why.innerHTML = `<h3><span class="rb" style="background:${RT.brilliant[2]}">!!</span>Perché ${esc(m.san)} è brilliant</h3>` + explainBrilliant(ply - 1);
-    if (rv.why[ply - 1] === undefined && moves.length === H.length) loadWhy(ply - 1);
+    why.style.borderLeftColor = RT[a.r][2];
+    if (a.r === 'brilliant') {
+      why.innerHTML = `<h3><span class="rb" style="background:${RT.brilliant[2]}">!!</span>Perché ${esc(m.san)} è brilliant</h3>` + explainBrilliant(i) +
+        (rv.pv[i + 1]?.length ? `<p><button type="button" class="vedi" data-alt="a" data-k="0">Vedi la linea sulla scacchiera</button><br>${lineHTML(i, 'a', lineMoves(m.after, rv.pv[i + 1]))}</p>` : '');
+      if (rv.why[i] === undefined && moves.length === H.length) loadWhy(i);
+    } else {
+      why.innerHTML = `<h3><span class="rb" style="background:${RT[a.r][2]}">${RT[a.r][1]}</span>${esc(moveNum(i, H))} ${esc(m.san)} · ${RT[a.r][0]}</h3>` + explainMove(i);
+    }
+    if ((rv.pv[i] === undefined || rv.pv[i + 1] === undefined) && moves.length === H.length) loadLines(i);
   } else { why.hidden = true; why.innerHTML = ''; }
   // grafico della valutazione
   const pts = [whiteEval(rv.e0, 'w').v, ...moves.map((x, i) => whiteEval(x.e, H[i].color === 'w' ? 'b' : 'w').v)];
@@ -1085,7 +1245,14 @@ function drawReview() {
   const box = $('rvMoves'), cur = box.querySelector('.cur');
   if (cur && (cur.offsetTop < box.scrollTop || cur.offsetTop + cur.offsetHeight > box.scrollTop + box.clientHeight)) box.scrollTop = cur.offsetTop - box.clientHeight / 2;
 }
-function goPly(p) { if (!rv) return; rv.ply = Math.max(0, Math.min(rv.H.length, p)); drawReview(); }
+function goPly(p) { if (!rv) return; rv.alt = null; rv.ply = Math.max(0, Math.min(rv.H.length, p)); drawReview(); }
+// "Vedi": mostra sulla scacchiera la mossa migliore o il seguito; ogni mossa della linea si può cliccare
+for (const id of ['rvWhy', 'rvNow']) $(id).addEventListener('click', e => {
+  if (!rv) return;
+  if (e.target.closest('[data-back]')) { rv.alt = null; drawReview(); return; }
+  const b = e.target.closest('[data-alt]'); if (!b) return;
+  rv.alt = { i: rv.ply - 1, tag: b.dataset.alt, k: +b.dataset.k }; drawReview();
+});
 $('rvMoves').addEventListener('click', e => { const b = e.target.closest('button[data-p]'); if (b) goPly(+b.dataset.p); });
 document.querySelector('.rvnav').addEventListener('click', e => {
   const n = e.target.closest('button')?.dataset.n; if (!n || !rv) return;
@@ -1099,7 +1266,28 @@ $('rv').addEventListener('keydown', e => {
 $('rvX').addEventListener('click', () => $('rv').close());
 $('rv').addEventListener('close', () => { rv?.ctrl.abort(); rv = null; });
 
+// sezioni anno/mese compresse: lo stato resta anche quando la pagina si aggiorna durante la ricerca
+$('out').addEventListener('toggle', e => {
+  const id = e.target.dataset?.id; if (!id) return;
+  if (e.target.open) closed.delete(id); else closed.add(id);
+}, true);
 $('out').addEventListener('click', async e => {
+  const fb = e.target.closest('[data-fk]');
+  if (fb) {
+    const k = fb.dataset.fk, v = fb.dataset.fv, adding = sel.get(k) !== v;
+    if (adding) sel.set(k, v); else sel.delete(k);
+    if (adding) for (const id of [...closed]) closed.delete(id); // mostra subito i risultati
+    clearTimeout(renderT); draw(...lastR);
+    if (adding) $('fbar')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return;
+  }
+  if (e.target.closest('[data-fclear]')) { sel.clear(); clearTimeout(renderT); draw(...lastR); return; }
+  const fo = e.target.closest('[data-fold]');
+  if (fo) {
+    const shut = fo.dataset.fold === '1';
+    for (const d of $('out').querySelectorAll('details[data-id]')) d.open = !shut;
+    return;
+  }
   const rb = e.target.closest('button[data-rv]');
   if (rb) { openReview(rb.dataset.rv, +rb.dataset.ply); return; }
   const btn = e.target.closest('button[data-pgn]'); if (!btn) return;
