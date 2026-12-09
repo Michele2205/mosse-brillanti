@@ -165,6 +165,20 @@ dialog#rv[open]{display:flex;flex-direction:column}
 .vedi{border:1px solid var(--acc);background:transparent;color:var(--ink);border-radius:999px;padding:2px 12px;font:600 13px Inter,sans-serif;cursor:pointer;margin-left:4px}
 .vedi:hover{background:var(--acc);color:#fff}
 #rvBoard.alt .board{outline:3px dashed var(--acc);outline-offset:3px}
+/* mosse alternative sulla scacchiera dell'analisi */
+.board.play span{cursor:pointer}
+.board.play span.sel{box-shadow:inset 0 0 0 4px #f2c14e}
+.board.play span.dot::after{content:"";position:absolute;width:28%;height:28%;border-radius:50%;background:rgba(20,40,38,.35);pointer-events:none}
+.board.play span.cap::after{content:"";position:absolute;inset:6%;border-radius:50%;border:4px solid rgba(20,40,38,.35);pointer-events:none}
+.rvline.txt{display:inline;font-weight:600;font-size:14px}
+.rb.live{background:#6b7d7a}
+.liveev{font:800 24px Archivo,sans-serif}
+.depthbar{height:6px;background:var(--line);border-radius:3px;overflow:hidden;margin:-2px 0 10px}
+.depthbar i{display:block;height:100%;background:var(--acc);transition:width .2s}
+.rvnow .varhd{display:block;margin-bottom:2px}
+.rvnow .rvline{margin:0 0 6px}
+.rvnow .rvline button{display:inline-flex;align-items:center}
+@media(prefers-reduced-motion:reduce){.depthbar i{transition:none}}
 #rvProg{font-size:14px;color:var(--mute);margin-bottom:8px}
 #rvGraph{display:block;width:100%;height:110px;border-radius:8px;cursor:pointer;background:#3a4a48}
 .rvsum{width:100%;border-collapse:collapse;font-size:14px;margin:14px 0}

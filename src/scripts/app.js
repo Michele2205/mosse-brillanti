@@ -736,7 +736,8 @@ function stop() {
 
 /* ---------- Disegno dei risultati ---------- */
 const GLYPH = { k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟' };
-function boardHTML(fen, from, to, flip, badge = { t: '!!' }) {
+// mark (solo analisi partita): casa selezionata e case dove il pezzo può andare
+function boardHTML(fen, from, to, flip, badge = { t: '!!' }, mark = null) {
   const cells = [];
   fen.split(' ')[0].split('/').forEach((row, r) => {
     let c = 0;
@@ -746,8 +747,10 @@ function boardHTML(fen, from, to, flip, badge = { t: '!!' }) {
     }
   });
   if (flip) cells.reverse();
-  return '<div class="board" aria-hidden="true">' + cells.map(x => {
-    const cls = ((x.r + x.c) % 2 ? 'd' : 'l') + (x.sq === from || x.sq === to ? ' h' : '');
+  return `<div class="board${mark ? ' play' : ''}" aria-hidden="true">` + cells.map(x => {
+    const cls = ((x.r + x.c) % 2 ? 'd' : 'l') + (x.sq === from || x.sq === to ? ' h' : '') +
+      (mark ? (x.sq === mark.sel ? ' sel' : '') + (mark.dots?.has(x.sq) ? (x.p ? ' cap' : ' dot') : '') : '');
+    if (mark) return `<span class="${cls}" data-sq="${x.sq}">${x.p ? `<b class="${x.p === x.p.toUpperCase() ? 'pw' : 'pb'}">${GLYPH[x.p.toLowerCase()]}︎</b>` : ''}${x.sq === to && badge ? `<i class="bb"${badge.c ? ` style="background:${badge.c};color:#fff"` : ''}>${badge.t}</i>` : ''}</span>`;
     const pc = x.p ? `<b class="${x.p === x.p.toUpperCase() ? 'pw' : 'pb'}">${GLYPH[x.p.toLowerCase()]}︎</b>` : '';
     return `<span class="${cls}">${pc}${x.sq === to && badge ? `<i class="bb"${badge.c ? ` style="background:${badge.c};color:#fff"` : ''}>${badge.t}</i>` : ''}</span>`;
   }).join('') + '</div>';
@@ -903,8 +906,8 @@ async function openReview(url, ply) {
   const f = readForm();
   const c = new Chess(); c.loadPgn(item.g.pgn.replace(/^%.*/gm, ''));
   const H = c.history({ verbose: true }), hd = c.header();
-  rv?.ctrl.abort();
-  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, pv: [], lineReq: {}, alt: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
+  rv?.ctrl.abort(); endLive(rv);
+  rv = { H, item, ply, f, why: {}, flip: item.g.color === 'b', moves: [], e0: null, pv: [], lineReq: {}, alt: null, v: null, pick: null, ctrl: new AbortController(), white: hd.White || 'Bianco', black: hd.Black || 'Nero' };
   $('rvT').textContent = `${rv.white} – ${rv.black} · ${new Date(item.g.ts).toLocaleDateString('it-IT', { day: 'numeric', month: 'long', year: 'numeric' })}`;
   $('rv').showModal(); drawReview();
   const rec = await cacheGet(item.k);
@@ -1078,12 +1081,21 @@ async function loadWhy(i) {
 /* ---------- Commento di ogni mossa: classificazione, mossa migliore e perché ----------
    Le valutazioni sono quelle che hanno deciso la classificazione; le linee sono le varianti principali di Stockfish
    (posizione prima della mossa = cosa si doveva giocare, posizione dopo = come risponde l'avversario). */
-function evalKit() {
+// catena di posizioni: k = posizione (0 = iniziale), la mossa j porta dalla posizione j alla j+1
+function gameChain() {
   const { H, moves } = rv;
-  const evAt = k => k === 0 ? rv.e0 : moves[k - 1]?.e;
-  const stmAt = k => k === 0 ? H[0].color : invertColor(H[k - 1].color);
+  return { ev: k => k === 0 ? rv.e0 : moves[k - 1]?.e, stm: k => k === 0 ? H[0].color : invertColor(H[k - 1].color), mv: j => H[j] };
+}
+// la partita fino alla posizione base, poi le mosse della variante
+function varChain(v) {
+  const g = gameChain(), L = v.list;
+  return { ev: k => k <= v.base ? g.ev(k) : L[k - v.base - 1]?.e, stm: k => k <= v.base ? g.stm(k) : invertColor(L[k - v.base - 1].color), mv: j => j < v.base ? rv.H[j] : L[j - v.base] };
+}
+const mvNum = (i, mv) => { const n = Math.ceil((i + 1) / 2); return mv.color === 'w' ? `${n}.` : `${n}…`; };
+function evalKit(ch = gameChain()) {
+  const evAt = ch.ev, stmAt = ch.stm;
   const pawns = k => { const e = evAt(k); if (!e || e[0] === 'mate' || e[1] === undefined) return null; return Number(e[1]) / 100 * (stmAt(k) === 'w' ? 1 : -1); };
-  const loss = j => { if (j < 0) return null; const a = pawns(j), b = pawns(j + 1); if (a === null || b === null) return null; return H[j].color === 'w' ? a - b : b - a; };
+  const loss = j => { if (j < 0) return null; const a = pawns(j), b = pawns(j + 1); if (a === null || b === null) return null; return ch.mv(j).color === 'w' ? a - b : b - a; };
   // matto forzato nella posizione k: chi dà matto e in quante mosse
   const mateAt = k => { const e = evAt(k); if (e?.[0] !== 'mate' || e[1] === undefined) return null; const n = Number(e[1]); return { n: Math.abs(n), side: n > 0 ? stmAt(k) : invertColor(stmAt(k)) }; };
   return { evAt, stmAt, loss, mateAt };
@@ -1106,15 +1118,17 @@ function lineHTML(i, tag, ms) {
   const al = rv.alt;
   return `<span class="rvline">${ms.map((x, k) => `<button type="button" data-alt="${tag}" data-k="${k}" class="${al && al.i === i && al.tag === tag && al.k === k ? 'cur' : ''}">${esc(x.label)}</button>`).join(' ')}</span>`;
 }
-function explainMove(i) {
-  const { H, moves } = rv, m = H[i], a = moves[i], who = m.color === 'w' ? 'il Bianco' : 'il Nero';
-  const K = evalKit(), d = K.loss(i), mb = K.mateAt(i), ma = K.mateAt(i + 1);
+// o (varianti): { ch, m, a, pvB, pvA, plain }; senza o, la mossa i della partita
+function explainMove(i, o = {}) {
+  const ch = o.ch || gameChain(), m = o.m || rv.H[i], a = o.a || rv.moves[i], who = m.color === 'w' ? 'il Bianco' : 'il Nero';
+  const K = evalKit(ch), d = K.loss(i), mb = K.mateAt(i), ma = K.mateAt(i + 1);
   const best = a.b && a.b !== m.san ? a.b : '';
   const lost = d === null ? '' : d <= 0.05 ? 'non perde nulla' : `perde ${pedoni(d)} di valutazione`;
-  const o1 = K.loss(i - 1), oppErr = o1 !== null && o1 >= 0.8 ? `${moveNum(i - 1, H)} ${H[i - 1].san}` : '';
+  const o1 = K.loss(i - 1), oppErr = o1 !== null && o1 >= 0.8 ? `${mvNum(i - 1, ch.mv(i - 1))} ${ch.mv(i - 1).san}` : '';
   const out = [];
   let s = '';
   switch (a.r) {
+    case 'brilliant': s = 'Brilliant! È un sacrificio e allo stesso tempo una delle mosse migliori (regole di Brilliant Chess).'; break;
     case 'book': s = 'Mossa di teoria: la posizione è nel libro delle aperture.'; break;
     case 'forced': s = "Era l'unica mossa legale."; break;
     case 'best': s = 'È la mossa migliore secondo Stockfish.'; break;
@@ -1138,15 +1152,18 @@ function explainMove(i) {
   out.push(`<p class="hint">Valutazione: prima ${esc(it(whiteEval(K.evAt(i), K.stmAt(i)).t))}, dopo ${esc(it(whiteEval(K.evAt(i + 1), K.stmAt(i + 1)).t))} (+ = vantaggio del Bianco, − = del Nero).</p>`);
   // linee: cosa si doveva giocare e come risponde l'avversario
   const showBest = best && !['best', 'book', 'forced'].includes(a.r);
-  const pvB = rv.pv[i], pvA = rv.pv[i + 1];
+  const pvB = 'pvB' in o ? o.pvB : rv.pv[i], pvA = 'pvA' in o ? o.pvA : rv.pv[i + 1];
+  // nelle varianti le linee sono testo: per provarle basta muovere i pezzi
+  const showLine = (tag, fen, pv) => o.plain ? `<span class="rvline txt">${esc(lineSan(fen, pv, 10))}</span>` : lineHTML(i, tag, lineMoves(fen, pv));
+  const vedi = (tag, t) => o.plain ? '' : `<button type="button" class="vedi" data-alt="${tag}" data-k="0">${t}</button>`;
   if (showBest) {
     if (pvB === undefined) out.push('<p class="hint">Calcolo la linea della mossa migliore…</p>');
-    else if (pvB.length) out.push(`<p><b>Mossa migliore: ${esc(best)}.</b> <button type="button" class="vedi" data-alt="b" data-k="0">Vedi</button><br>${lineHTML(i, 'b', lineMoves(m.before, pvB))}</p>`);
+    else if (pvB.length) out.push(`<p><b>Mossa migliore: ${esc(best)}.</b> ${vedi('b', 'Vedi')}<br>${showLine('b', m.before, pvB)}</p>`);
   }
   if (!m.san.endsWith('#')) {
     const bad = ['inaccuracy', 'mistake', 'blunder', 'miss'].includes(a.r);
     if (pvA === undefined) out.push('<p class="hint">Calcolo il seguito…</p>');
-    else if (pvA.length) out.push(`<p><b>${bad ? 'Perché è un errore' : 'Il seguito'}:</b> ${bad ? `dopo ${esc(m.san)} l'avversario risponde così.` : 'la risposta migliore e come prosegue.'} <button type="button" class="vedi" data-alt="a" data-k="0">Vedi${bad ? ' perché' : ''}</button><br>${lineHTML(i, 'a', lineMoves(m.after, pvA))}</p>`);
+    else if (pvA.length) out.push(`<p><b>${bad ? 'Perché è un errore' : 'Il seguito'}:</b> ${bad ? `dopo ${esc(m.san)} l'avversario risponde così.` : 'la risposta migliore e come prosegue.'} ${vedi('a', bad ? 'Vedi perché' : 'Vedi')}<br>${showLine('a', m.after, pvA)}</p>`);
   }
   return out.join('');
 }
@@ -1183,6 +1200,147 @@ async function loadLines(i) {
     if (rv === me) drawReview();
   }
 }
+/* ---------- Mosse alternative: si muovono i pezzi sulla scacchiera dell'analisi ----------
+   rv.v = { base: posizione della partita da cui parte la variante, list: [mosse], k: mossa mostrata (0 = base) }.
+   Ogni mossa viene valutata in diretta da un motore dedicato (profondità crescente fino a quella scelta),
+   poi classificata con le stesse regole di Brilliant Chess usate per le mosse della partita. */
+const baseFen = p => p === 0 ? rv.H[0].before : rv.H[p - 1].after;
+function viewFen() {
+  const v = rv.v;
+  if (v && v.k > 0) return v.list[v.k - 1].after;
+  return baseFen(v ? v.base : rv.ply);
+}
+const shownNode = me => me.v && me.v.k > 0 ? me.v.list[me.v.k - 1] : null;
+function playMove(from, to) {
+  const fen = viewFen(), c = new Chess(fen);
+  const piece = c.get(from);
+  const promo = piece?.type === 'p' && (to[1] === '8' || to[1] === '1') ? 'q' : undefined;
+  let mv; try { mv = c.move({ from, to, promotion: promo }); } catch { return false; }
+  const uci = from + to + (promo || '');
+  rv.pick = null; rv.alt = null;
+  let v = rv.v;
+  // è la mossa giocata in partita: si va semplicemente avanti nella partita
+  const gm = (!v || v.k === 0) ? rv.H[v ? v.base : rv.ply] : null;
+  if (gm && gm.from + gm.to + (gm.promotion || '') === uci) { rv.v = null; goPly((v ? v.base : rv.ply) + 1); return true; }
+  if (!v) v = rv.v = { base: rv.ply, list: [], k: 0 };
+  // è già la mossa successiva della variante
+  if (v.list[v.k]?.uci === uci) { v.k++; liveKick(rv); drawReview(); return true; }
+  const mate = c.isCheckmate();
+  const node = { san: mv.san, uci, from, to, color: mv.color, before: mv.before, after: mv.after,
+    sac: mate || mv.promotion ? false : isSacrifice(mv), forced: mate ? false : isForced(mv), e: mate ? ['mate'] : null, pv: mate ? [] : null, live: null };
+  v.list = v.list.slice(0, v.k); v.list.push(node); v.k++;
+  liveKick(rv); drawReview();
+  return true;
+}
+// classificazione di una mossa della variante (null finché mancano le valutazioni)
+function rateNode(v, j) {
+  const n = v.list[j]; if (!n.e || !rv.openings) return null;
+  const ch = varChain(v), q = v.base + j;
+  const prev = []; for (let k = 0; k < 4 && q - k >= 0; k++) { const e = ch.ev(q - k); if (k === 0 && !e) return null; prev.push(e || []); }
+  const bestU = j === 0 ? null : v.list[j - 1].u;
+  if (j > 0 && !v.list[j - 1].e) return null;
+  const best = j === 0 ? (rv.moves[v.base]?.b ?? '') : (bestU ? uciToSan(bestU, n.before) : '');
+  const prevMv = j === 0 ? (v.base > 0 ? rv.H[v.base - 1] : null) : v.list[j - 1];
+  const prevSac = !prevMv ? false : j === 0 ? (new Chess(prevMv.after).isCheckmate() || prevMv.promotion ? false : isSacrifice(prevMv)) : prevMv.sac;
+  const r = n.forced ? 'forced' : rateFull(n.e, prev, best, n.san, n.after, n.color, n.sac, prevSac, rv.openings);
+  return { r, e: n.e, b: best };
+}
+// motore dedicato alle varianti: analizza prima la mossa mostrata, poi le altre ancora da valutare
+function liveKick(me) {
+  if (!me.openings && !me.openP) me.openP = getOpenings().then(o => { me.openings = o; if (rv === me) drawReview(); }).catch(() => {});
+  const cur = me.liveCur;
+  if (me.liveBusy) {
+    const want = shownNode(me);
+    const gone = cur && !me.v?.list.includes(cur);
+    if (cur && (gone || (want && !want.e && want !== cur))) { cur.cut = true; me.liveW?.postMessage('stop'); }
+    return;
+  }
+  if (me.v?.list.some(n => !n.e)) liveLoop(me);
+}
+async function liveLoop(me) {
+  me.liveBusy = true;
+  try {
+    if (!me.liveW) {
+      const files = await loadEngineParts(me.f.eng);
+      const [w] = await takeEngines(me.f, files, 1);
+      if (rv !== me) { giveEngines(me.f.engKey, [w]); return; }
+      me.liveW = w; w.postMessage('stop'); w.postMessage('ucinewgame'); await waitTillReady(w, me.ctrl.signal);
+    }
+    for (;;) {
+      if (rv !== me || !me.v) return;
+      const want = shownNode(me);
+      const node = want && !want.e ? want : me.v.list.find(n => !n.e);
+      if (!node) return;
+      me.liveCur = node; node.cut = false;
+      const r = await liveSearch(me, node);
+      me.liveCur = null;
+      if (node.cut) { node.live = null; continue; }
+      node.e = r.staticEval; node.u = r.uci; node.pv = r.pv || [];
+      liveDraw(me);
+    }
+  } catch (err) {
+    if (err.message !== 'canceled' && rv === me) { me.liveErr = err.message === 'engine' ? 'il motore non si è caricato.' : err.message; drawReview(); }
+  } finally { me.liveBusy = false; me.liveCur = null; }
+}
+function liveSearch(me, node) {
+  const w = me.liveW, sig = me.ctrl.signal;
+  w.postMessage(`position fen ${node.after}`);
+  w.postMessage(`go depth ${me.f.depth}`);
+  return new Promise((res, rej) => {
+    let se, pv;
+    const read = e => {
+      if (typeof e.data !== 'string') return;
+      for (const l of e.data.split('\n')) {
+        if (l.startsWith('info') && l.includes(' score ')) {
+          const t = l.trim().split(/\s+/);
+          se = formatStaticEval(l) ?? se; pv = formatPv(l) ?? pv;
+          if (!node.cut) { node.live = { e: se, depth: +t[t.indexOf('depth') + 1], pv }; liveDraw(me); }
+        } else if (l.startsWith('bestmove')) {
+          done(); const u = l.trim().split(/\s+/)[1];
+          res({ staticEval: se ?? [], uci: u && u !== '(none)' ? u : undefined, pv }); return;
+        }
+      }
+    };
+    const ab = () => { done(); rej(new Error('canceled')); };
+    const done = () => { w.removeEventListener('message', read); sig.removeEventListener('abort', ab); };
+    w.addEventListener('message', read); sig.addEventListener('abort', ab);
+  });
+}
+function liveDraw(me) {
+  if (me.drawT) return;
+  me.drawT = setTimeout(() => { me.drawT = 0; if (rv === me) drawReview(); }, 120);
+}
+function endLive(me) {
+  if (!me?.liveW) return;
+  me.liveW.postMessage('stop'); giveEngines(me.f.engKey, [me.liveW]); me.liveW = null;
+}
+function explainNode(v, j) {
+  const n = v.list[j], i = v.base + j, a = rateNode(v, j);
+  const it = t => t.replace('.', ',');
+  const stmAfter = invertColor(n.color);
+  if (!a) {
+    const L = n.live, D = rv.f.depth;
+    const out = [`<h3><span class="rb live">…</span>${esc(mvNum(i, n))} ${esc(n.san)} · valutazione in diretta</h3>`];
+    if (rv.liveErr) out.push(`<p class="hint">Motore non disponibile: ${esc(rv.liveErr)}</p>`);
+    else if (L?.e) out.push(`<p><b class="liveev">${esc(it(whiteEval(L.e, stmAfter).t))}</b> <span class="hint">profondità ${L.depth || 0} di ${D}</span></p><div class="depthbar"><i style="width:${Math.min(100, (L.depth || 0) / D * 100)}%"></i></div>` +
+      (L.pv?.length ? `<p><b>Linea:</b> <span class="rvline txt">${esc(lineSan(n.after, L.pv, 10))}</span></p>` : ''));
+    else out.push(`<p class="hint">${n.e ? 'Aspetto la valutazione della posizione precedente…' : 'Avvio il motore…'}</p>`);
+    return out.join('');
+  }
+  const pvB = j === 0 ? rv.pv[v.base] : v.list[j - 1].pv;
+  return `<h3><span class="rb" style="background:${RT[a.r][2]}">${RT[a.r][1]}</span>${esc(mvNum(i, n))} ${esc(n.san)} · ${RT[a.r][0]} <small class="hint">&nbsp;variante</small></h3>` +
+    explainMove(i, { ch: varChain(v), m: n, a, pvB: pvB ?? undefined, pvA: n.pv ?? undefined, plain: true });
+}
+function varBar(v) {
+  const H = rv.H;
+  const from = v.base === 0 ? 'dalla posizione iniziale' : `dopo ${mvNum(v.base - 1, H[v.base - 1])} ${H[v.base - 1].san}`;
+  const ms = v.list.map((n, j) => {
+    const a = rateNode(v, j), i = v.base + j;
+    const lab = n.color === 'w' || j === 0 ? `${mvNum(i, n)} ${n.san}` : n.san;
+    return `<button type="button" data-vk="${j + 1}" class="${v.k === j + 1 ? 'cur' : ''}">${a ? `<span class="rb" style="background:${RT[a.r][2]}">${RT[a.r][1]}</span>` : ''}${esc(lab)}</button>`;
+  }).join(' ');
+  return `<span class="varhd"><b>Variante</b> ${esc(from)}</span><span class="rvline">${ms}</span><button type="button" class="vedi" data-back>Torna alla partita</button>`;
+}
 function drawReview() {
   if (!rv) return;
   const { H, moves, ply } = rv;
@@ -1194,10 +1352,26 @@ function drawReview() {
     const ms = lineMoves(alt.tag === 'b' ? m.before : m.after, rv.pv[ply - 1 + (alt.tag === 'b' ? 0 : 1)] || []);
     altMv = ms[Math.min(alt.k, ms.length - 1)]; if (!altMv) alt = rv.alt = null;
   }
+  // pezzo selezionato per una mossa alternativa: case raggiungibili
+  const v = rv.v, vn = v ? shownNode(rv) : null, va = vn ? rateNode(v, v.k - 1) : null;
+  let mark = null;
+  if (!altMv) {
+    mark = { sel: rv.pick, dots: new Set() };
+    if (rv.pick) { try { for (const x of new Chess(viewFen()).moves({ square: rv.pick, verbose: true })) mark.dots.add(x.to); } catch {} }
+  }
   $('rvBoard').innerHTML = altMv ? boardHTML(altMv.fen, altMv.from, altMv.to, rv.flip, null)
-    : boardHTML(fen, m?.from, m?.to, rv.flip, a ? { t: RT[a.r][1], c: RT[a.r][2] } : null);
-  $('rvBoard').classList.toggle('alt', !!altMv);
-  if (!m) $('rvNow').textContent = 'Posizione iniziale.';
+    : vn ? boardHTML(vn.after, vn.from, vn.to, rv.flip, va ? { t: RT[va.r][1], c: RT[va.r][2] } : { t: '…', c: '#6b7d7a' }, mark)
+    : boardHTML(fen, m?.from, m?.to, rv.flip, a ? { t: RT[a.r][1], c: RT[a.r][2] } : null, mark);
+  $('rvBoard').classList.toggle('alt', !!altMv || !!vn);
+  if (v) {
+    $('rvNow').innerHTML = varBar(v);
+    if (vn) {
+      const why = $('rvWhy');
+      why.hidden = false; why.style.borderLeftColor = va ? RT[va.r][2] : 'var(--mute)';
+      why.innerHTML = explainNode(v, v.k - 1);
+    }
+  }
+  else if (!m) $('rvNow').innerHTML = 'Posizione iniziale. <span class="hint">Muovi un pezzo per provare una mossa diversa.</span>';
   else if (altMv) $('rvNow').innerHTML = `<b>Variante: ${esc(altMv.label)}</b> <span class="hint">(non giocata)</span> <button type="button" class="vedi" data-back>Torna alla partita</button>`;
   else {
     const n = Math.ceil(ply / 2), num = ply % 2 ? `${n}.` : `${n}…`;
@@ -1206,7 +1380,8 @@ function drawReview() {
   }
   // commento della mossa selezionata (per le brilliant, la spiegazione completa del sacrificio)
   const why = $('rvWhy');
-  if (a) {
+  if (vn) { /* commento della variante già scritto sopra */ }
+  else if (a) {
     const i = ply - 1;
     why.hidden = false;
     why.style.borderLeftColor = RT[a.r][2];
@@ -1245,26 +1420,51 @@ function drawReview() {
   const box = $('rvMoves'), cur = box.querySelector('.cur');
   if (cur && (cur.offsetTop < box.scrollTop || cur.offsetTop + cur.offsetHeight > box.scrollTop + box.clientHeight)) box.scrollTop = cur.offsetTop - box.clientHeight / 2;
 }
-function goPly(p) { if (!rv) return; rv.alt = null; rv.ply = Math.max(0, Math.min(rv.H.length, p)); drawReview(); }
+function goPly(p) { if (!rv) return; rv.alt = null; rv.pick = null; rv.v = null; rv.ply = Math.max(0, Math.min(rv.H.length, p)); liveKick(rv); drawReview(); }
+// avanti/indietro: dentro la variante si scorrono le sue mosse, altrimenti la partita
+function stepPly(d) {
+  if (!rv) return;
+  const v = rv.v;
+  if (!v) return goPly(rv.ply + d);
+  rv.pick = null; rv.alt = null;
+  if (d < 0 && v.k === 0) return goPly(v.base - 1);
+  v.k = Math.max(0, Math.min(v.list.length, v.k + d));
+  liveKick(rv); drawReview();
+}
+// clic sulla scacchiera: primo clic sceglie il pezzo, secondo clic la casa di arrivo
+$('rvBoard').addEventListener('click', e => {
+  if (!rv) return;
+  if (rv.alt) { rv.alt = null; drawReview(); return; }
+  const sq = e.target.closest('[data-sq]')?.dataset.sq; if (!sq) return;
+  const c = new Chess(viewFen());
+  if (rv.pick && rv.pick !== sq && c.moves({ square: rv.pick, verbose: true }).some(x => x.to === sq)) { playMove(rv.pick, sq); return; }
+  const p = c.get(sq);
+  rv.pick = p && p.color === c.turn() && rv.pick !== sq ? sq : null;
+  drawReview();
+});
 // "Vedi": mostra sulla scacchiera la mossa migliore o il seguito; ogni mossa della linea si può cliccare
 for (const id of ['rvWhy', 'rvNow']) $(id).addEventListener('click', e => {
   if (!rv) return;
-  if (e.target.closest('[data-back]')) { rv.alt = null; drawReview(); return; }
+  if (e.target.closest('[data-back]')) { if (rv.alt) { rv.alt = null; drawReview(); } else if (rv.v) goPly(rv.v.base); return; }
+  const vk = e.target.closest('[data-vk]');
+  if (vk && rv.v) { rv.v.k = +vk.dataset.vk; rv.pick = null; rv.alt = null; liveKick(rv); drawReview(); return; }
   const b = e.target.closest('[data-alt]'); if (!b) return;
   rv.alt = { i: rv.ply - 1, tag: b.dataset.alt, k: +b.dataset.k }; drawReview();
 });
 $('rvMoves').addEventListener('click', e => { const b = e.target.closest('button[data-p]'); if (b) goPly(+b.dataset.p); });
 document.querySelector('.rvnav').addEventListener('click', e => {
   const n = e.target.closest('button')?.dataset.n; if (!n || !rv) return;
-  goPly({ first: 0, prev: rv.ply - 1, next: rv.ply + 1, last: rv.H.length }[n]);
+  if (n === 'prev' || n === 'next') return stepPly(n === 'prev' ? -1 : 1);
+  goPly({ first: 0, last: rv.H.length }[n]);
 });
 $('rvGraph').addEventListener('click', e => { if (!rv) return; const r = $('rvGraph').getBoundingClientRect(); goPly(Math.round((e.clientX - r.left) / r.width * rv.H.length)); });
 $('rv').addEventListener('keydown', e => {
-  if (e.key === 'ArrowLeft') { goPly(rv.ply - 1); e.preventDefault(); }
-  if (e.key === 'ArrowRight') { goPly(rv.ply + 1); e.preventDefault(); }
+  if (!rv) return;
+  if (e.key === 'ArrowLeft') { stepPly(-1); e.preventDefault(); }
+  if (e.key === 'ArrowRight') { stepPly(1); e.preventDefault(); }
 });
 $('rvX').addEventListener('click', () => $('rv').close());
-$('rv').addEventListener('close', () => { rv?.ctrl.abort(); rv = null; });
+$('rv').addEventListener('close', () => { rv?.ctrl.abort(); endLive(rv); rv = null; });
 
 // sezioni anno/mese compresse: lo stato resta anche quando la pagina si aggiorna durante la ricerca
 $('out').addEventListener('toggle', e => {
