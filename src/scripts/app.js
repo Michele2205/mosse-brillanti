@@ -1534,7 +1534,7 @@ try {
   if (s) {
     $('user').value = s.user || '';
     document.querySelector(`[name=plat][value=${s.plat === 'lichess' ? 'lichess' : 'chesscom'}]`).checked = true;
-    if ([15, 18, 21].includes(s.depth)) $('depth').value = s.depth;
+    if ([12, 15, 18, 21].includes(s.depth)) $('depth').value = s.depth;
     const pr = document.querySelector(`[name=per][value="${['1', '3', '12'].includes(s.per) ? s.per : 'all'}"]`); if (pr) pr.checked = true;
     if (s.smart === false) $('smart').checked = false;
     if (ENGINES[s.eng2]) $('eng').value = s.eng2;
